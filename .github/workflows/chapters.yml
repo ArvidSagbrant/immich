@@ -132,7 +132,7 @@ jobs:
             --mount "type=bind,src=$PWD,dst=/workspace" \
             --mount "type=bind,src=$(readlink -f "$(command -v mise)"),dst=/usr/local/bin/mise,readonly" \
             --mount "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock" \
-            --env CI=true --env NODE_OPTIONS --env MISE_JOBS --env MISE_TASK_RUN_AUTO_INSTALL \
+            --env CI=true --env MISE_ENV=ci --env NODE_OPTIONS --env MISE_JOBS --env MISE_TASK_RUN_AUTO_INSTALL \
             --env MISE_DISABLE_TOOLS --env npm_config_verify_deps_before_run \
             --env MISE_TRUSTED_CONFIG_PATHS=/workspace/source --env CARGO_BUILD_JOBS=2 \
             "$VERIFICATION_IMAGE" -ec '
