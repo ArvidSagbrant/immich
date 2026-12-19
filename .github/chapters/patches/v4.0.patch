@@ -326,11 +326,11 @@ index 98cf813cb44eaa0854745b29b4cab4055e865770..dc8c7bdf156b973245c5d6be88e5fb3b
          return this.assetRepository.upsertFile({ assetId: id, type: pathType as AssetFileType, path: newPath });
 diff --git a/server/src/dtos/asset-chapters.dto.ts b/server/src/dtos/asset-chapters.dto.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef310dd3f4148cab04fa22ab431bb3a92e609ba1
+index 0000000000000000000000000000000000000000..adb7bac3c7481c83e582a43afcb5c92e1f9149eb
 --- /dev/null
 +++ b/server/src/dtos/asset-chapters.dto.ts
 @@ -0,0 +1,13 @@
-+import { createZodDto } from 'nestjs-zod';
++import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 +import z from 'zod';
 +
 +export const AssetChapterSchema = z
@@ -433,6 +433,90 @@ index ef11988bd935a69000ba3bb0441d55da543ddb98..47b8aeed653dd32fccdd7f0ed30b961d
    AssetUploadCleanup = 'AssetUploadCleanup',
    AssetUploadCleanupQueueAll = 'AssetUploadCleanupQueueAll',
  
+diff --git a/server/src/queries/asset.repository.sql b/server/src/queries/asset.repository.sql
+index 7f145fa402f1da5b39d05c1c98ffbaa62bac3f67..3021dece7d0d3e18da30362b9cdf8d54298fe6b9 100644
+--- a/server/src/queries/asset.repository.sql
++++ b/server/src/queries/asset.repository.sql
+@@ -603,6 +603,7 @@ order by
+ -- AssetRepository.getForVideo
+ select
+   "asset"."originalPath",
++  "asset"."updatedAt",
+   (
+     select
+       "asset_file"."path"
+diff --git a/server/src/queries/video.stream.repository.sql b/server/src/queries/video.stream.repository.sql
+index 520ee584f4c119bad13c08704c3dcb62cad030f2..3086bca6d86526cfd1339f10d0165985720a9100 100644
+--- a/server/src/queries/video.stream.repository.sql
++++ b/server/src/queries/video.stream.repository.sql
+@@ -50,6 +50,25 @@ where
+ 
+ -- VideoStreamRepository.getForMainPlaylist
+ select
++  (
++    select
++      to_json(obj)
++    from
++      (
++        select
++          "asset_audio"."index",
++          "asset_audio"."codecName",
++          "asset_audio"."profile",
++          "asset_audio"."bitrate"
++        from
++          (
++            select
++              1
++          ) as "dummy"
++        where
++          "asset_audio"."assetId" is not null
++      ) as obj
++  ) as "audioStream",
+   (
+     select
+       to_json(obj)
+@@ -113,6 +132,7 @@ select
+ from
+   "asset"
+   inner join "asset_exif" on "asset"."id" = "asset_exif"."assetId"
++  left join "asset_audio" on "asset"."id" = "asset_audio"."assetId"
+   inner join "asset_video" on "asset"."id" = "asset_video"."assetId"
+   inner join "asset_keyframe" on "asset"."id" = "asset_keyframe"."assetId"
+ where
+@@ -120,6 +140,25 @@ where
+ 
+ -- VideoStreamRepository.getForMediaPlaylist
+ select
++  (
++    select
++      to_json(obj)
++    from
++      (
++        select
++          "asset_audio"."index",
++          "asset_audio"."codecName",
++          "asset_audio"."profile",
++          "asset_audio"."bitrate"
++        from
++          (
++            select
++              1
++          ) as "dummy"
++        where
++          "asset_audio"."assetId" is not null
++      ) as obj
++  ) as "audioStream",
+   (
+     select
+       to_json(obj)
+@@ -184,6 +223,7 @@ from
+   "asset"
+   inner join "asset_exif" on "asset"."id" = "asset_exif"."assetId"
+   inner join "video_stream_session" on "asset"."id" = "video_stream_session"."assetId"
++  left join "asset_audio" on "asset"."id" = "asset_audio"."assetId"
+   inner join "asset_video" on "asset"."id" = "asset_video"."assetId"
+   inner join "asset_keyframe" on "asset"."id" = "asset_keyframe"."assetId"
+ where
 diff --git a/server/src/repositories/asset-job.repository.ts b/server/src/repositories/asset-job.repository.ts
 index cd6715ac15ea34b633118950aedd57cb16039d62..5ee5c7805a40d944640434583ea34b99e1e13e78 100644
 --- a/server/src/repositories/asset-job.repository.ts
@@ -1077,7 +1161,7 @@ index ce1834aa897dd266c628e18b3839d2a2ce0ed8be..6627fc7b4e1900633d5709639e13da32
      await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: dto.assetIds });
  
 diff --git a/server/src/services/hls.service.spec.ts b/server/src/services/hls.service.spec.ts
-index 3b13dc15bf28b34db99f6140d878b46a77f53018..3c89c312ed96b6f0aaa56969d1bad54a4e460cb3 100644
+index 3b13dc15bf28b34db99f6140d878b46a77f53018..508213b72d17694fdf6e7803441a9a36196c6724 100644
 --- a/server/src/services/hls.service.spec.ts
 +++ b/server/src/services/hls.service.spec.ts
 @@ -1,5 +1,6 @@
@@ -1092,7 +1176,7 @@ index 3b13dc15bf28b34db99f6140d878b46a77f53018..3c89c312ed96b6f0aaa56969d1bad54a
  ${sessionId}/14/playlist.m3u8
  `;
  
-+const eiffelOriginalStream = `#EXT-X-STREAM-INF:BANDWIDTH=5779676,RESOLUTION=1080x1920,CODECS="avc1.640028,mp4a.40.2",VIDEO-RANGE=SDR,FRAME-RATE=24.910,STABLE-VARIANT-ID="original"
++const eiffelOriginalStream = `#EXT-X-STREAM-INF:BANDWIDTH=5779676,RESOLUTION=1080x1920,CODECS="avc1.640028,mp4a.40.2",VIDEO-RANGE=SDR,FRAME-RATE=24.908,STABLE-VARIANT-ID="original"
 +${sessionId}/${HLS_ORIGINAL_VARIANT_INDEX}/playlist.m3u8
 +`;
 +
@@ -1119,7 +1203,7 @@ index 3b13dc15bf28b34db99f6140d878b46a77f53018..3c89c312ed96b6f0aaa56969d1bad54a
 +seg_4.m4s
 +#EXTINF:3.412556,
 +seg_5.m4s
-+#EXTINF:1.806500,
++#EXTINF:1.806644,
 +seg_6.m4s
 +#EXT-X-ENDLIST
 +`;
