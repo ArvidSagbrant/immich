@@ -128,7 +128,18 @@ jobs:
         env:
           VERIFICATION_IMAGE: ${{ steps.plan.outputs.verification_image }}
         run: |
-          docker run --rm --network host --workdir /workspace --entrypoint bash \
+          pull_log="$RUNNER_TEMP/immich-verification-image-pull.log"
+          for delay in 60 120; do
+            if docker pull "$VERIFICATION_IMAGE" 2>&1 | tee "$pull_log"; then
+              break
+            fi
+            grep -Eiq 'toomanyrequests|too many requests' "$pull_log" || exit 1
+            sleep "$delay"
+          done
+          if ! docker image inspect "$VERIFICATION_IMAGE" > /dev/null 2>&1; then
+            docker pull "$VERIFICATION_IMAGE"
+          fi
+          docker run --rm --pull never --network host --workdir /workspace --entrypoint bash \
             --mount "type=bind,src=$PWD,dst=/workspace" \
             --mount "type=bind,src=$(readlink -f "$(command -v mise)"),dst=/usr/local/bin/mise,readonly" \
             --mount "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock" \
