@@ -35,9 +35,11 @@ The original upstream Docker workflow is independent of this workflow and may re
 
 `recipes.json` selects the patch by stable release series. `v3.3.patch` adapts the feature to the stable release's SDK calls, `$lib` imports, and happy-dom test framework. `v3.4.patch` retains the newer query architecture and browser tests. The original feature implementation remains available in the local feature branch.
 
-Generated OpenAPI and SDK files are intentionally excluded from both patches. The build runs `mise //:open-api` on the patched release to regenerate them against that release's API. This avoids applying old generated files over unrelated upstream API changes.
+`v4.0.patch` carries the player deployed on v3.4.1 forward, including embedded chapters, preview sheets, 10-second seek buttons, and the Original HLS rendition. Immich v4 verification uses the pinned upstream server development image for its libvips and native addon requirements.
 
-The hosted runner's JDK 21 is used for OpenAPI generation because the stable release requests Java without an entry in its mise lockfile. The remaining build tools are installed from upstream's locked versions.
+Generated OpenAPI and SDK files are excluded from the patches. The build runs `mise //:open-api` on the patched release to regenerate them against that release's API.
+
+OpenAPI generation uses JDK 21 on the host for v3 and in the development container for v4. The remaining build tools are installed from upstream's locked versions.
 
 Patch application first performs `git apply --check --whitespace=error` on a clean checkout. A conflict stops the workflow before source changes, verification, or publishing. There is no fuzzy conflict recovery, automatic conflict resolution, or partial chapter build. Test or build failures also prevent publishing.
 
@@ -51,7 +53,7 @@ Builds run on GitHub-hosted Ubuntu, not on the workstation. Verification uses on
 
 BuildKit also limits concurrent registry connections to one. If an image build fails with a GHCR HTTP 429 rate limit, the workflow inspects the latest Buildx history record and retries on the same builder after 60 seconds, then 120 seconds. Cached work is reused; feature tests are not repeated. There are at most three build attempts. Other build failures, missing history, and exhausted retries fail the job and prevent recording the image as successfully built. Each attempt uses the same image tags, platform, cache and publication settings.
 
-The recipe resolves and applies both patches using Python's standard library and Git. Its small unit tests cover release/profile selection, immutable tagging, serial verification commands, and conflict handling without partial writes.
+The recipe resolves and applies patches using Python's standard library and Git. Its unit tests cover release/profile selection, immutable tagging, serial verification commands, and conflict handling without partial writes.
 
 ```sh
 mise -C .github/chapters run test

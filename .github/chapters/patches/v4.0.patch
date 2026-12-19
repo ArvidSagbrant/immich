@@ -1,0 +1,3684 @@
+diff --git a/i18n/en.json b/i18n/en.json
+index 06c1460f3d2296e31189b81de328cc0b2a349651..76cf661a369acf83a0ac42a63cf3aee0163472b9 100644
+--- a/i18n/en.json
++++ b/i18n/en.json
+@@ -2400,9 +2400,12 @@
+   "version_history": "Version History",
+   "version_history_item": "Installed {version} on {date}",
+   "video": "Video",
++  "video_chapter": "Chapter {number}",
++  "video_chapters": "Chapters",
+   "video_hover_setting": "Play video thumbnail on hover",
+   "video_hover_setting_description": "Play video thumbnail when mouse is hovering over item. Even when disabled, playback can be started by hovering over the play icon.",
+   "video_quality": "Video quality",
++  "video_quality_original": "Original",
+   "videos": "Videos",
+   "videos_count": "{count, plural, one {# Video} other {# Videos}}",
+   "view": "View",
+diff --git a/packages/sdk/src/index.ts b/packages/sdk/src/index.ts
+index 779376a4fd6836ad3e54f44aeacccf019f9184da..e4ed4cb713f21125002d54f30a392a3eebb09b33 100644
+--- a/packages/sdk/src/index.ts
++++ b/packages/sdk/src/index.ts
+@@ -87,6 +87,12 @@ export const getAssetThumbnailPath = (id: string) => `/assets/${id}/thumbnail`;
+ export const getAssetPlaybackPath = (id: string) =>
+   `/assets/${id}/video/playback`;
+ 
++export const getAssetVideoPreviewPath = (id: string) =>
++  `/assets/${id}/video/preview`;
++
++export const getAssetVideoPreviewSheetPath = (id: string) =>
++  `/assets/${id}/video/preview-sheet`;
++
+ export const getUserProfileImagePath = (userId: string) =>
+   `/users/${userId}/profile-image`;
+ 
+diff --git a/server/src/constants.ts b/server/src/constants.ts
+index a8088303665688e0a86a427f008582472ae8a30a..6b731b8c8517e26201264fd30d088aef2eb56fe6 100644
+--- a/server/src/constants.ts
++++ b/server/src/constants.ts
+@@ -282,6 +282,7 @@ export const HLS_VARIANTS = [
+   { resolution: 2160, codec: VideoCodec.Hevc, bitrate: 14_000_000 },
+   { resolution: 2160, codec: VideoCodec.H264, bitrate: 25_000_000 },
+ ];
++export const HLS_ORIGINAL_VARIANT_INDEX = HLS_VARIANTS.length;
+ export const HLS_VERSION = 7;
+ 
+ export type CodecLevel = { maxFrame: number; maxRate: number; token: string };
+diff --git a/server/src/controllers/asset-media.controller.spec.ts b/server/src/controllers/asset-media.controller.spec.ts
+index 2242f3ae37fb25346eb087932beb2eb442f40e8b..f59cdc077a7a2c32109daf30623fceafa4a03842 100644
+--- a/server/src/controllers/asset-media.controller.spec.ts
++++ b/server/src/controllers/asset-media.controller.spec.ts
+@@ -2,9 +2,10 @@ import request from 'supertest';
+ import { AssetMediaController } from 'src/controllers/asset-media.controller.js';
+ import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
+ import { AssetMediaSize } from 'src/dtos/asset-media.dto.js';
+-import { AssetMetadataKey } from 'src/enum.js';
++import { AssetMetadataKey, Permission } from 'src/enum.js';
+ import { LoggingRepository } from 'src/repositories/logging.repository.js';
+ import { AssetMediaService } from 'src/services/asset-media.service.js';
++import { authStub } from 'test/fixtures/auth.stub.js';
+ import { factory } from 'test/small.factory.js';
+ import { ControllerContext, automock, controllerSetup, mockBaseService } from 'test/utils.js';
+ 
+@@ -44,6 +45,48 @@ describe(AssetMediaController.name, () => {
+     ctx.reset();
+   });
+ 
++  describe('GET /assets/:id/video/preview', () => {
++    it.each(['', '?time=-1', '?time=1.5', '?time=NaN'])('rejects an invalid timestamp: %s', async (query) => {
++      const { status } = await request(ctx.getHttpServer()).get(`/assets/${factory.uuid()}/video/preview${query}`);
++      expect(status).toBe(400);
++      expect(service.getVideoPreview).not.toHaveBeenCalled();
++    });
++
++    it('returns a private JPEG with the same shared-link permissions as video playback', async () => {
++      const id = factory.uuid();
++      const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
++      ctx.authenticate.mockResolvedValue(authStub.adminSharedLink);
++      service.getVideoPreview.mockResolvedValue(jpeg);
++
++      const { status, headers, body } = await request(ctx.getHttpServer()).get(
++        `/assets/${id}/video/preview?time=5&key=secret`,
++      );
++
++      expect(status).toBe(200);
++      expect(headers['content-type']).toBe('image/jpeg');
++      expect(headers['cache-control']).toBe('private, no-store');
++      expect(body).toEqual(jpeg);
++      expect(service.getVideoPreview).toHaveBeenCalledWith(authStub.adminSharedLink, id, 5);
++      expect(ctx.authenticate).toHaveBeenCalledWith(
++        expect.objectContaining({
++          metadata: expect.objectContaining({ permission: Permission.AssetView, sharedLinkRoute: true }),
++        }),
++      );
++    });
++  });
++
++  it('returns a non-cacheable pending response for a video preview sheet', async () => {
++    const id = factory.uuid();
++    ctx.authenticate.mockResolvedValue(authStub.adminSharedLink);
++    service.getVideoPreviewSheet.mockResolvedValue(undefined);
++
++    const { status, headers } = await request(ctx.getHttpServer()).get(`/assets/${id}/video/preview-sheet?key=secret`);
++
++    expect(status).toBe(204);
++    expect(headers['cache-control']).toBe('private, no-store');
++    expect(service.getVideoPreviewSheet).toHaveBeenCalledWith(authStub.adminSharedLink, id);
++  });
++
+   describe('POST /assets', () => {
+     it('should accept metadata', async () => {
+       const mobileMetadata = { key: AssetMetadataKey.MobileApp, value: { iCloudId: '123' } };
+diff --git a/server/src/controllers/asset-media.controller.ts b/server/src/controllers/asset-media.controller.ts
+index fbc16b80a1e9c7d11ce0f0be8599fdd3f78109b1..436e82fbda2500af99483c6666780aa5b23f138a 100644
+--- a/server/src/controllers/asset-media.controller.ts
++++ b/server/src/controllers/asset-media.controller.ts
+@@ -2,6 +2,7 @@ import {
+   Body,
+   Controller,
+   Get,
++  Header,
+   HttpCode,
+   HttpStatus,
+   Next,
+@@ -11,10 +12,11 @@ import {
+   Query,
+   Req,
+   Res,
++  StreamableFile,
+   UploadedFiles,
+   UseInterceptors,
+ } from '@nestjs/common';
+-import { ApiBody, ApiConsumes, ApiHeader, ApiResponse, ApiTags } from '@nestjs/swagger';
++import { ApiBody, ApiConsumes, ApiHeader, ApiNoContentResponse, ApiResponse, ApiTags } from '@nestjs/swagger';
+ import { type NextFunction, type Request, type Response } from 'express';
+ import { CrossOriginResource, Endpoint, HistoryBuilder } from 'src/decorators.js';
+ import {
+@@ -27,6 +29,7 @@ import {
+   AssetMediaCreateDto,
+   AssetMediaOptionsDto,
+   AssetMediaSize,
++  VideoPreviewOptionsDto,
+ } from 'src/dtos/asset-media.dto.js';
+ import { AssetDownloadOriginalDto } from 'src/dtos/asset.dto.js';
+ import { type AuthDto } from 'src/dtos/auth.dto.js';
+@@ -170,6 +173,48 @@ export class AssetMediaController {
+     await sendFile(res, next, () => this.service.playbackVideo(auth, id), this.logger);
+   }
+ 
++  @Get(':id/video/preview')
++  @FileResponse()
++  @Header('Cache-Control', 'private, no-store')
++  @Authenticated({ permission: Permission.AssetView, sharedLink: true })
++  @Endpoint({
++    summary: 'Preview a video position',
++    description: 'Returns a small JPEG preview of the video at the given timestamp.',
++    history: new HistoryBuilder().added('v3'),
++  })
++  async getAssetVideoPreview(
++    @Auth() auth: AuthDto,
++    @Param() { id }: UUIDParamDto,
++    @Query() { time }: VideoPreviewOptionsDto,
++  ): Promise<StreamableFile> {
++    return new StreamableFile(await this.service.getVideoPreview(auth, id, time), { type: 'image/jpeg' });
++  }
++
++  @Get(':id/video/preview-sheet')
++  @FileResponse()
++  @ApiNoContentResponse({ description: 'The preview sheet is not ready.' })
++  @Authenticated({ permission: Permission.AssetView, sharedLink: true })
++  @Endpoint({
++    summary: 'Get video preview sheet',
++    description: 'Returns a JPEG grid of timeline previews with the cell layout in X-Immich-Preview-Layout.',
++    history: new HistoryBuilder().added('v3'),
++  })
++  async getAssetVideoPreviewSheet(
++    @Auth() auth: AuthDto,
++    @Param() { id }: UUIDParamDto,
++    @Res() res: Response,
++    @Next() next: NextFunction,
++  ) {
++    const result = await this.service.getVideoPreviewSheet(auth, id);
++    if (!result) {
++      res.header('Cache-Control', 'private, no-store').status(HttpStatus.NO_CONTENT).end();
++      return;
++    }
++    const { width, height, columns, interval, count } = result.layout;
++    res.header('X-Immich-Preview-Layout', [width, height, columns, interval, count].join(','));
++    await sendFile(res, next, () => result.file, this.logger);
++  }
++
+   @Post('bulk-upload-check')
+   @Authenticated({ permission: Permission.AssetUpload })
+   @Endpoint({
+diff --git a/server/src/controllers/asset.controller.spec.ts b/server/src/controllers/asset.controller.spec.ts
+index 50c356fdf89d41b4b360f8725331f898359e9503..ec3369e720e13cc0df7840cf45090bc49d6b1f2d 100644
+--- a/server/src/controllers/asset.controller.spec.ts
++++ b/server/src/controllers/asset.controller.spec.ts
+@@ -1,7 +1,8 @@
+ import request from 'supertest';
+ import { AssetController } from 'src/controllers/asset.controller.js';
+-import { AssetMetadataKey } from 'src/enum.js';
++import { AssetMetadataKey, Permission } from 'src/enum.js';
+ import { AssetService } from 'src/services/asset.service.js';
++import { authStub } from 'test/fixtures/auth.stub.js';
+ import { factory } from 'test/small.factory.js';
+ import { ControllerContext, controllerSetup, mockBaseService } from 'test/utils.js';
+ 
+@@ -81,6 +82,43 @@ describe(AssetController.name, () => {
+     });
+   });
+ 
++  describe('GET /assets/:id/chapters', () => {
++    it('validates the asset id', async () => {
++      const { status } = await request(ctx.getHttpServer()).get('/assets/invalid/chapters');
++      expect(status).toBe(400);
++      expect(service.getChapters).not.toHaveBeenCalled();
++    });
++
++    it('allows shared-link authentication and returns only chapter data', async () => {
++      const id = factory.uuid();
++      const chapters = [{ startTime: 0, endTime: 5, title: 'Intro' }];
++      ctx.authenticate.mockResolvedValue(authStub.adminSharedLink);
++      service.getChapters.mockResolvedValue(chapters);
++      const { status, body } = await request(ctx.getHttpServer()).get(`/assets/${id}/chapters?key=secret`);
++      expect(status).toBe(200);
++      expect(body).toEqual(chapters);
++      expect(service.getChapters).toHaveBeenCalledWith(authStub.adminSharedLink, id);
++      expect(ctx.authenticate).toHaveBeenCalledWith(
++        expect.objectContaining({
++          queryParams: { key: 'secret' },
++          metadata: expect.objectContaining({ permission: Permission.AssetRead, sharedLinkRoute: true }),
++        }),
++      );
++    });
++  });
++
++  describe('read-only chapter metadata', () => {
++    it.each(['/assets/metadata', '/assets/:id/metadata'])('rejects writes through %s', async (route) => {
++      const id = factory.uuid();
++      const { status } = await request(ctx.getHttpServer())
++        .put(route.replace(':id', () => id))
++        .send({ items: [{ assetId: id, key: AssetMetadataKey.VideoChapters, value: { chapters: [] } }] });
++      expect(status).toBe(400);
++      expect(service.upsertMetadata).not.toHaveBeenCalled();
++      expect(service.upsertBulkMetadata).not.toHaveBeenCalled();
++    });
++  });
++
+   describe('PUT /assets/copy', () => {
+     it('should require target and source id', async () => {
+       const { status, body } = await request(ctx.getHttpServer()).put('/assets/copy').send({});
+diff --git a/server/src/controllers/asset.controller.ts b/server/src/controllers/asset.controller.ts
+index 20d922d0769d14d46878a60a5a16e721e4f89d3f..fb7e4ed97faee0360a416b233bdc44fb32f1a206 100644
+--- a/server/src/controllers/asset.controller.ts
++++ b/server/src/controllers/asset.controller.ts
+@@ -1,6 +1,7 @@
+ import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query } from '@nestjs/common';
+ import { ApiExcludeEndpoint, ApiTags } from '@nestjs/swagger';
+ import { Endpoint, HistoryBuilder } from 'src/decorators.js';
++import { AssetChapterResponseDto } from 'src/dtos/asset-chapters.dto.js';
+ import { AssetResponseDto } from 'src/dtos/asset-response.dto.js';
+ import {
+   AssetBulkDeleteDto,
+@@ -173,6 +174,18 @@ export class AssetController {
+     return this.service.getMetadata(auth, id);
+   }
+ 
++  @Get(':id/chapters')
++  @Authenticated({ permission: Permission.AssetRead, sharedLink: true })
++  @Endpoint({
++    summary: 'Get embedded video chapters',
++    description:
++      'Retrieve read-only chapter titles and times extracted from the original video. Returns an empty list when no chapters are available.',
++    history: new HistoryBuilder().added('v3').beta('v3'),
++  })
++  getAssetChapters(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto): Promise<AssetChapterResponseDto[]> {
++    return this.service.getChapters(auth, id);
++  }
++
+   @Get(':id/ocr')
+   @Authenticated({ permission: Permission.AssetRead })
+   @Endpoint({
+diff --git a/server/src/controllers/index.spec.ts b/server/src/controllers/index.spec.ts
+index 9a5bd16981dca8d0da998bcf2ce0c6883a83fdbb..c44e036d06e1664899b5a123d14ed646d9dcf71f 100644
+--- a/server/src/controllers/index.spec.ts
++++ b/server/src/controllers/index.spec.ts
+@@ -50,9 +50,12 @@ const SHARED_LINK_ROUTES = new Set([
+   'GET albums/:id',
+   'GET albums/:id/map-markers',
+   'GET assets/:id',
++  'GET assets/:id/chapters',
+   'GET assets/:id/original',
+   'GET assets/:id/thumbnail',
+   'GET assets/:id/video/playback',
++  'GET assets/:id/video/preview',
++  'GET assets/:id/video/preview-sheet',
+   'GET assets/:id/video/stream/:sessionId/:variantIndex/:filename',
+   'GET assets/:id/video/stream/:sessionId/:variantIndex/playlist.m3u8',
+   'GET assets/:id/video/stream/main.m3u8',
+diff --git a/server/src/cores/storage.core.ts b/server/src/cores/storage.core.ts
+index 98cf813cb44eaa0854745b29b4cab4055e865770..dc8c7bdf156b973245c5d6be88e5fb3b2dcf8f61 100644
+--- a/server/src/cores/storage.core.ts
++++ b/server/src/cores/storage.core.ts
+@@ -133,6 +133,14 @@ export class StorageCore {
+     return StorageCore.getNestedPath(StorageFolder.EncodedVideo, asset.ownerId, `${asset.id}.mp4`);
+   }
+ 
++  static getVideoPreviewSheetPath(asset: ThumbnailPathEntity & { fileModifiedAt: Date; duration: number | null }) {
++    return StorageCore.getNestedPath(
++      StorageFolder.Thumbnails,
++      asset.ownerId,
++      `${asset.id}_video_preview_v1_${asset.fileModifiedAt.getTime()}_${asset.duration}.jpg`,
++    );
++  }
++
+   static getHlsSessionFolder({ ownerId, sessionId }: HlsSessionFolder) {
+     return StorageCore.getNestedPath(StorageFolder.EncodedVideo, ownerId, sessionId);
+   }
+@@ -332,6 +340,7 @@ export class StorageCore {
+       case AssetFileType.EncodedVideo:
+       case AssetFileType.Thumbnail:
+       case AssetFileType.Preview:
++      case AssetFileType.VideoPreviewSheet:
+       case AssetFileType.Sidecar:
+       case AssetPathType.EncodedVideo: {
+         return this.assetRepository.upsertFile({ assetId: id, type: pathType as AssetFileType, path: newPath });
+diff --git a/server/src/dtos/asset-chapters.dto.ts b/server/src/dtos/asset-chapters.dto.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef310dd3f4148cab04fa22ab431bb3a92e609ba1
+--- /dev/null
++++ b/server/src/dtos/asset-chapters.dto.ts
+@@ -0,0 +1,13 @@
++import { createZodDto } from 'nestjs-zod';
++import z from 'zod';
++
++export const AssetChapterSchema = z
++  .object({
++    startTime: z.number().nonnegative().meta({ format: 'double' }).describe('Chapter start time in seconds'),
++    endTime: z.number().positive().meta({ format: 'double' }).describe('Chapter end time in seconds'),
++    title: z.string().nullable().describe('Embedded chapter title, if present'),
++  })
++  .refine(({ startTime, endTime }) => endTime > startTime)
++  .meta({ id: 'AssetChapterResponseDto' });
++
++export class AssetChapterResponseDto extends createZodDto(AssetChapterSchema) {}
+diff --git a/server/src/dtos/asset-media.dto.ts b/server/src/dtos/asset-media.dto.ts
+index 86395d56b648539b2a6d5240c39f622a296ff735..aac0be5552737c9f89d2c5116d7b68558e504f5a 100644
+--- a/server/src/dtos/asset-media.dto.ts
++++ b/server/src/dtos/asset-media.dto.ts
+@@ -68,6 +68,10 @@ export class AssetMediaOptionsDto extends createZodDto({
+   edited: stringToBool.default(false).optional().describe('Return edited asset if available'),
+ }) {}
+ 
++export class VideoPreviewOptionsDto extends createZodDto(
++  z.object({ time: z.coerce.number().int().min(0).max(2_147_483_647).describe('Timestamp in whole seconds') }),
++) {}
++
+ export class AssetMediaCreateDto extends createZodDto(AssetMediaCreateSchema) {}
+ 
+ export class AssetBulkUploadCheckDto extends createZodDto({
+diff --git a/server/src/dtos/asset.dto.ts b/server/src/dtos/asset.dto.ts
+index d7c445ad286271f4fc3384cc5c1439ef60cd675b..b0b392881e9b0a542a0151b4fbd7d27829dc97d6 100644
+--- a/server/src/dtos/asset.dto.ts
++++ b/server/src/dtos/asset.dto.ts
+@@ -2,7 +2,7 @@ import { createZodDto } from '@immich/nestjs-standard-schema/zod';
+ import z from 'zod';
+ import { HistoryBuilder } from 'src/decorators.js';
+ import { BulkIdsSchema } from 'src/dtos/asset-ids.response.dto.js';
+-import { AssetType, AssetVisibilitySchema } from 'src/enum.js';
++import { AssetMetadataKey, AssetType, AssetVisibilitySchema } from 'src/enum.js';
+ import { AssetStats } from 'src/repositories/asset.repository.js';
+ import {
+   IsNotSiblingOf,
+@@ -86,9 +86,14 @@ const AssetJobsSchema = AssetIdsSchema.extend({
+   name: AssetJobNameSchema,
+ }).meta({ id: 'AssetJobsDto' });
+ 
++const WritableMetadataKeySchema = z
++  .string()
++  .refine((key) => key !== AssetMetadataKey.VideoChapters, 'Embedded video chapters are read-only')
++  .describe('Metadata key');
++
+ export const AssetMetadataUpsertItemSchema = z
+   .object({
+-    key: z.string().describe('Metadata key'),
++    key: WritableMetadataKeySchema,
+     value: z.record(z.string(), z.unknown()).describe('Metadata value (object)'),
+   })
+   .meta({ id: 'AssetMetadataUpsertItemDto' });
+@@ -96,7 +101,7 @@ export const AssetMetadataUpsertItemSchema = z
+ const AssetMetadataBulkUpsertItemSchema = z
+   .object({
+     assetId: z.uuidv4().describe('Asset ID'),
+-    key: z.string().describe('Metadata key'),
++    key: WritableMetadataKeySchema,
+     value: z.record(z.string(), z.unknown()).describe('Metadata value (object)'),
+   })
+   .meta({ id: 'AssetMetadataBulkUpsertItemDto' });
+diff --git a/server/src/enum.ts b/server/src/enum.ts
+index ef11988bd935a69000ba3bb0441d55da543ddb98..47b8aeed653dd32fccdd7f0ed30b961d2668b913 100644
+--- a/server/src/enum.ts
++++ b/server/src/enum.ts
+@@ -68,6 +68,7 @@ export enum AssetFileType {
+   Thumbnail = 'thumbnail',
+   Sidecar = 'sidecar',
+   EncodedVideo = 'encoded_video',
++  VideoPreviewSheet = 'video_preview_sheet',
+ }
+ 
+ export const AssetFileTypeSchema = z.enum(AssetFileType).describe('Type of file').meta({ id: 'AssetFileType' });
+@@ -423,6 +424,7 @@ export const UserMetadataKeySchema = z
+ 
+ export enum AssetMetadataKey {
+   MobileApp = 'mobile-app',
++  VideoChapters = 'video-chapters',
+ }
+ 
+ export enum UserAvatarColor {
+@@ -500,6 +502,7 @@ export enum ManualJobName {
+   MemoryCleanup = 'memory-cleanup',
+   MemoryCreate = 'memory-create',
+   BackupDatabase = 'backup-database',
++  VideoPreviewSheets = 'video-preview-sheets',
+   IntegrityMissingFiles = `integrity-missing-files`,
+   IntegrityUntrackedFiles = `integrity-untracked-files`,
+   IntegrityChecksumFiles = `integrity-checksum-mismatch`,
+@@ -931,6 +934,8 @@ export enum JobName {
+   AssetFileMigration = 'AssetFileMigration',
+   AssetGenerateThumbnailsQueueAll = 'AssetGenerateThumbnailsQueueAll',
+   AssetGenerateThumbnails = 'AssetGenerateThumbnails',
++  AssetGenerateVideoPreviewSheet = 'AssetGenerateVideoPreviewSheet',
++  AssetGenerateVideoPreviewSheetsQueueAll = 'AssetGenerateVideoPreviewSheetsQueueAll',
+   AssetUploadCleanup = 'AssetUploadCleanup',
+   AssetUploadCleanupQueueAll = 'AssetUploadCleanupQueueAll',
+ 
+diff --git a/server/src/repositories/asset-job.repository.ts b/server/src/repositories/asset-job.repository.ts
+index cd6715ac15ea34b633118950aedd57cb16039d62..5ee5c7805a40d944640434583ea34b99e1e13e78 100644
+--- a/server/src/repositories/asset-job.repository.ts
++++ b/server/src/repositories/asset-job.repository.ts
+@@ -329,6 +329,19 @@ export class AssetJobRepository {
+       .stream();
+   }
+ 
++  streamForVideoPreviewSheets() {
++    return this.db
++      .selectFrom('asset')
++      .select('asset.id')
++      .where('asset.type', '=', AssetType.Video)
++      .where('asset.duration', '>', 0)
++      .where('asset.visibility', '!=', AssetVisibility.Hidden)
++      .where('asset.deletedAt', 'is', null)
++      .where('asset.isOffline', '=', false)
++      .orderBy('asset.duration', 'asc')
++      .stream();
++  }
++
+   @GenerateSql({ params: [DummyValue.UUID] })
+   getForVideoConversion(id: string) {
+     return this.db
+diff --git a/server/src/repositories/asset.repository.ts b/server/src/repositories/asset.repository.ts
+index 18b9838c055acd23cc09327fd2be5a0229a419bc..b152a211a9e37f2e728f7ab3c41a77d2447e29b9 100644
+--- a/server/src/repositories/asset.repository.ts
++++ b/server/src/repositories/asset.repository.ts
+@@ -1196,7 +1196,7 @@ export class AssetRepository {
+   async getForVideo(id: string) {
+     return this.db
+       .selectFrom('asset')
+-      .select(['asset.originalPath'])
++      .select(['asset.originalPath', 'asset.updatedAt'])
+       .select((eb) => withFilePath(eb, AssetFileType.EncodedVideo).as('encodedVideoPath'))
+       .where('asset.id', '=', id)
+       .where('asset.type', '=', AssetType.Video)
+diff --git a/server/src/repositories/job.repository.ts b/server/src/repositories/job.repository.ts
+index a5c69d1d491ff0e95a880cc23f8d3c8c3833aed0..4871cf4b050311343208fa9068e04b4d0cfc0b5e 100644
+--- a/server/src/repositories/job.repository.ts
++++ b/server/src/repositories/job.repository.ts
+@@ -273,6 +273,12 @@ export class JobRepository {
+       case JobName.StorageTemplateMigrationSingle: {
+         return { jobId: item.data.id };
+       }
++      case JobName.AssetGenerateVideoPreviewSheet: {
++        return { deduplication: { id: `${item.name}-${item.data.id}` } };
++      }
++      case JobName.AssetGenerateVideoPreviewSheetsQueueAll: {
++        return { deduplication: { id: item.name } };
++      }
+       case JobName.PersonGenerateThumbnail: {
+         return { priority: 1 };
+       }
+diff --git a/server/src/repositories/media.repository.spec.ts b/server/src/repositories/media.repository.spec.ts
+index 2e7a57bbbca14c583fb54c1ff9b8976c191234d0..2d0ded9e76a126eda5d390d266a28646581b79a4 100644
+--- a/server/src/repositories/media.repository.spec.ts
++++ b/server/src/repositories/media.repository.spec.ts
+@@ -3,6 +3,7 @@ import ffmpeg, { FfprobeData } from 'fluent-ffmpeg';
+ import { mkdtempDisposableSync, statSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
+ import { AssetEditAction, AssetEditActionItem, MirrorAxis } from 'src/dtos/editing.dto.js';
+ import { Colorspace, ImageEffort, ImageFormat } from 'src/enum.js';
+ import { LoggingRepository } from 'src/repositories/logging.repository.js';
+@@ -49,6 +50,51 @@ describe(MediaRepository.name, () => {
+     return decoded.pixels(sut['transform']({ edits }));
+   };
+ 
++  describe('embedded chapters', () => {
++    const fixtures = fileURLToPath(new URL('../../test/fixtures/chapters/', import.meta.url));
++
++    it.each(['chapters.mp4', 'quicktime.mov', 'nero.mp4', 'chapters.mkv'])(
++      'extracts chapter times and titles from %s',
++      async (filename) => {
++        const result = await sut.probe(join(fixtures, filename));
++        expect(result.chapters).toEqual([
++          { startTime: 0, endTime: 1, title: 'Intro' },
++          { startTime: 1, endTime: 2, title: 'Snow = 雪' },
++          { startTime: 2, endTime: 3, title: null },
++        ]);
++      },
++    );
++
++    it('returns no chapters for a video without chapters', async () => {
++      const result = await sut.probe(join(fixtures, 'no-chapters.mp4'));
++      expect(result.chapters).toEqual([]);
++    });
++  });
++
++  it('decodes a JPEG at the requested video position and returns no image past the end', async () => {
++    const input = fileURLToPath(new URL('../../test/fixtures/chapters/chapters.mp4', import.meta.url));
++    const image = await sut.getVideoPreview(input, 1);
++    expect(image).toBeDefined();
++    expect(image?.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]));
++    const { width, height } = await sut.getImageMetadata(image!);
++    expect(width).toBeLessThanOrEqual(192);
++    expect(height).toBeLessThanOrEqual(108);
++    await expect(sut.getVideoPreview(input, 10)).resolves.toBeUndefined();
++  });
++
++  it.each([1, 5])('generates a single JPEG grid of video frames sampled every %s seconds', async (interval) => {
++    const input = fileURLToPath(new URL('../../test/fixtures/chapters/chapters.mp4', import.meta.url));
++    const image = await sut.generateVideoPreviewSheet(input, {
++      width: 160,
++      height: 90,
++      columns: 2,
++      interval,
++      count: 3,
++    });
++    expect(image.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]));
++    expect(await sut.getImageMetadata(image)).toMatchObject({ width: 320, height: 180 });
++  });
++
+   describe('edit (single actions)', () => {
+     it('should apply crop edit correctly', async () => {
+       const result = await applyEdits(
+diff --git a/server/src/repositories/media.repository.ts b/server/src/repositories/media.repository.ts
+index 5832b5ff8ff842e1e82fbbbfa2e06f41eb959c7e..3fe88350c9b42cf3682de7c56f0619a8713aa8b5 100644
+--- a/server/src/repositories/media.repository.ts
++++ b/server/src/repositories/media.repository.ts
+@@ -4,9 +4,11 @@ import { ExifDateTime, WriteTags, exiftool } from 'exiftool-vendored';
+ import ffmpeg, { FfprobeData, FfprobeStream } from 'fluent-ffmpeg';
+ import { camelCase, upperFirst } from 'lodash-es';
+ import { Duration } from 'luxon';
+-import { spawn } from 'node:child_process';
++import { execFile, spawn } from 'node:child_process';
+ import fs from 'node:fs/promises';
+-import { Writable } from 'node:stream';
++import { Readable, Writable } from 'node:stream';
++import { pipeline } from 'node:stream/promises';
++import { promisify } from 'node:util';
+ import { Exif } from 'src/database.js';
+ import {
+   AacProfile,
+@@ -32,7 +34,9 @@ import type {
+   VideoInfo,
+   VideoPacketInfo,
+ } from 'src/types.js';
++import { extractChapters } from 'src/utils/chapters.js';
+ import { handlePromiseError } from 'src/utils/misc.js';
++import type { VideoPreviewSheetLayout } from 'src/utils/video-preview-sheet.js';
+ 
+ const probe = (input: string, options: string[]): Promise<FfprobeData> =>
+   new Promise((resolve, reject) =>
+@@ -40,6 +44,7 @@ const probe = (input: string, options: string[]): Promise<FfprobeData> =>
+   );
+ 
+ const pascalCase = (str: string) => upperFirst(camelCase(str.toLowerCase()));
++const execFileAsync = promisify(execFile);
+ 
+ const ROTATIONS: Record<number, Step | undefined> = { 90: 'rotate90', 180: 'rotate180', 270: 'rotate270' };
+ 
+@@ -64,6 +69,114 @@ export class MediaRepository {
+     this.logger.setContext(MediaRepository.name);
+   }
+ 
++  async getVideoPreview(input: string, time: number): Promise<Buffer | undefined> {
++    const args = [
++      '-nostdin',
++      '-v',
++      'error',
++      '-protocol_whitelist',
++      'file',
++      '-filter_threads',
++      '1',
++      '-threads',
++      '2',
++      '-ss',
++      String(time),
++      '-i',
++      input,
++      '-map',
++      '0:V:0',
++      '-vf',
++      'scale=192:108:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
++      '-frames:v',
++      '1',
++      '-c:v',
++      'mjpeg',
++      '-threads',
++      '1',
++      '-f',
++      'image2pipe',
++      'pipe:1',
++    ];
++
++    try {
++      const { stdout } = await execFileAsync('ffmpeg', args, {
++        encoding: 'buffer',
++        killSignal: 'SIGKILL',
++        maxBuffer: 64 * 1024,
++        timeout: 5000,
++      });
++      return stdout.length > 0 ? stdout : undefined;
++    } catch {
++      return undefined;
++    }
++  }
++
++  async generateVideoPreviewSheet(input: string, layout: VideoPreviewSheetLayout) {
++    const frames = layout.interval >= 5 ? await this.getSparseVideoPreviewFrames(input, layout) : undefined;
++    const { width, height, columns, interval, count } = layout;
++    const filters = [
++      ...(frames ? [] : [`fps=fps=1/${interval}:start_time=0:round=up`]),
++      `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
++      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
++      'setsar=1',
++      `tile=${columns}x${Math.ceil(count / columns)}:nb_frames=${count}`,
++    ];
++    const args = [
++      '-nostdin',
++      '-v',
++      'error',
++      '-protocol_whitelist',
++      frames ? 'pipe' : 'file',
++      '-filter_threads',
++      '1',
++      '-threads',
++      '2',
++      ...(frames ? ['-f', 'image2pipe', '-c:v', 'mjpeg', '-i', 'pipe:0'] : ['-i', input]),
++      '-map',
++      '0:V:0',
++      '-map_metadata',
++      '-1',
++      '-vf',
++      filters.join(','),
++      '-frames:v',
++      '1',
++      '-c:v',
++      'mjpeg',
++      '-q:v',
++      '5',
++      '-threads',
++      '1',
++      '-f',
++      'image2pipe',
++      'pipe:1',
++    ];
++    const process = execFileAsync('ffmpeg', args, {
++      encoding: 'buffer',
++      killSignal: 'SIGKILL',
++      maxBuffer: 4 * 1024 * 1024,
++      timeout: 20 * 60 * 1000,
++    });
++    const [{ stdout }] = await Promise.all([
++      process,
++      frames ? pipeline(Readable.from(frames), process.child.stdin!) : undefined,
++    ]);
++    return stdout;
++  }
++
++  private async getSparseVideoPreviewFrames(input: string, { interval, count }: VideoPreviewSheetLayout) {
++    const frames: Buffer[] = [];
++    let previous: Buffer | undefined;
++    for (let index = 0; index < count; index++) {
++      previous = (await this.getVideoPreview(input, index * interval)) ?? previous;
++      if (!previous) {
++        throw new Error('No frame is available at the start of the video');
++      }
++      frames.push(previous);
++    }
++    return frames;
++  }
++
+   /**
+   @param input file path to the input image
+   @param tags binary tags to read, e.g. `PreviewImage`
+@@ -182,8 +295,9 @@ export class MediaRepository {
+   }
+ 
+   async probe(input: string, options?: ProbeOptions): Promise<VideoInfo> {
+-    const results = await probe(input, options?.countFrames ? ['-count_packets'] : []); // gets frame count quickly: https://stackoverflow.com/a/28376817
++    const results = await probe(input, ['-show_chapters', ...(options?.countFrames ? ['-count_packets'] : [])]);
+     return {
++      chapters: extractChapters(results.chapters, this.parseFloat(results.format.duration)),
+       format: {
+         formatName: results.format.format_name,
+         formatLongName: results.format.format_long_name,
+diff --git a/server/src/repositories/video-stream.repository.ts b/server/src/repositories/video-stream.repository.ts
+index 1681562ea911e3a9d4cc661e9cbae497f86b7242..78ae1b1d2bfa1c3ec61ea8b613afcebdc50aa716 100644
+--- a/server/src/repositories/video-stream.repository.ts
++++ b/server/src/repositories/video-stream.repository.ts
+@@ -77,8 +77,10 @@ export class VideoStreamRepository {
+       .selectFrom('asset')
+       .innerJoin('asset_exif', 'asset.id', 'asset_exif.assetId')
+       .where('asset.id', '=', id)
++      .leftJoin('asset_audio', 'asset.id', 'asset_audio.assetId')
+       .innerJoin('asset_video', 'asset.id', 'asset_video.assetId')
+       .innerJoin('asset_keyframe', 'asset.id', 'asset_keyframe.assetId')
++      .select((eb) => withAudioStream(eb).as('audioStream'))
+       .select((eb) => withVideoStream(eb).$notNull().as('videoStream'))
+       .select((eb) => withVideoPackets(eb).$notNull().as('packets'))
+       .executeTakeFirst();
+@@ -93,8 +95,10 @@ export class VideoStreamRepository {
+       .where('asset.id', '=', id)
+       .where('video_stream_session.id', '=', sessionId)
+       .where('video_stream_session.expiresAt', '>', new Date())
++      .leftJoin('asset_audio', 'asset.id', 'asset_audio.assetId')
+       .innerJoin('asset_video', 'asset.id', 'asset_video.assetId')
+       .innerJoin('asset_keyframe', 'asset.id', 'asset_keyframe.assetId')
++      .select((eb) => withAudioStream(eb).as('audioStream'))
+       .select((eb) => withVideoStream(eb).$notNull().as('videoStream'))
+       .select((eb) => withVideoPackets(eb).$notNull().as('packets'))
+       .executeTakeFirst();
+diff --git a/server/src/services/asset-media.service.spec.ts b/server/src/services/asset-media.service.spec.ts
+index a9ff26fe606c40f96c102c0e8006b7934997a5a1..f64d946fe68ff47b838cd4dba129793a62b1e271 100644
+--- a/server/src/services/asset-media.service.spec.ts
++++ b/server/src/services/asset-media.service.spec.ts
+@@ -854,6 +854,7 @@ describe(AssetMediaService.name, () => {
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+       mocks.asset.getForVideo.mockResolvedValue({
+         originalPath: asset.originalPath,
++        updatedAt: asset.updatedAt,
+         encodedVideoPath: asset.files[0].path,
+       });
+ 
+@@ -871,6 +872,7 @@ describe(AssetMediaService.name, () => {
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+       mocks.asset.getForVideo.mockResolvedValue({
+         originalPath: asset.originalPath,
++        updatedAt: asset.updatedAt,
+         encodedVideoPath: null,
+       });
+ 
+@@ -884,6 +886,31 @@ describe(AssetMediaService.name, () => {
+     });
+   });
+ 
++  describe('getVideoPreview', () => {
++    it('checks access even when the requested frame is cached', async () => {
++      const asset = AssetFactory.create({ type: AssetType.Video });
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
++      mocks.asset.getForVideo.mockResolvedValue({
++        originalPath: asset.originalPath,
++        updatedAt: asset.updatedAt,
++        encodedVideoPath: null,
++      });
++      const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
++      mocks.media.getVideoPreview.mockResolvedValue(jpeg);
++
++      await expect(
++        Promise.all([
++          sut.getVideoPreview(authStub.admin, asset.id, 5),
++          sut.getVideoPreview(authStub.admin, asset.id, 5),
++        ]),
++      ).resolves.toEqual([jpeg, jpeg]);
++      expect(mocks.media.getVideoPreview).toHaveBeenCalledExactlyOnceWith(asset.originalPath, 5);
++
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
++      await expect(sut.getVideoPreview(authStub.admin, asset.id, 5)).rejects.toBeInstanceOf(BadRequestException);
++    });
++  });
++
+   describe('bulkUploadCheck', () => {
+     it('should accept hex and base64 checksums', async () => {
+       const file1 = Buffer.from('d2947b871a706081be194569951b7db246907957', 'hex');
+diff --git a/server/src/services/asset-media.service.ts b/server/src/services/asset-media.service.ts
+index 4e0f0cede5a8f778e1d73c0d551dfc8461c3c6e6..429ff917b7d2ff992d11bdfc02fc1c2db20d2585 100644
+--- a/server/src/services/asset-media.service.ts
++++ b/server/src/services/asset-media.service.ts
+@@ -1,4 +1,10 @@
+-import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
++import {
++  BadRequestException,
++  Injectable,
++  InternalServerErrorException,
++  NotFoundException,
++  ServiceUnavailableException,
++} from '@nestjs/common';
+ import sanitize from 'sanitize-filename';
+ import { StorageCore } from 'src/cores/storage.core.js';
+ import { Asset } from 'src/database.js';
+@@ -20,6 +26,7 @@ import { AssetDownloadOriginalDto } from 'src/dtos/asset.dto.js';
+ import { AuthDto, isEditedOnly, isMetadataHidden } from 'src/dtos/auth.dto.js';
+ import {
+   AssetFileType,
++  AssetType,
+   AssetVisibility,
+   CacheControl,
+   ChecksumAlgorithm,
+@@ -41,13 +48,20 @@ import {
+ } from 'src/utils/file.js';
+ import { mimeTypes } from 'src/utils/mime-types.js';
+ import { fromChecksum } from 'src/utils/request.js';
++import { getVideoPreviewSheetLayout } from 'src/utils/video-preview-sheet.js';
+ 
+ export interface AssetMediaRedirectResponse {
+   targetSize: AssetMediaSize | 'original';
+ }
+ 
++const MAX_CACHED_VIDEO_PREVIEWS = 128;
++const MAX_ACTIVE_VIDEO_PREVIEWS = 2;
++
+ @Injectable()
+ export class AssetMediaService extends BaseService {
++  private readonly videoPreviews = new Map<string, Buffer>();
++  private readonly activeVideoPreviews = new Map<string, Promise<Buffer>>();
++
+   async getUploadAssetIdByChecksum(auth: AuthDto, checksum?: string): Promise<AssetMediaResponseDto | undefined> {
+     if (!checksum) {
+       return;
+@@ -305,6 +319,70 @@ export class AssetMediaService extends BaseService {
+     });
+   }
+ 
++  async getVideoPreview(auth: AuthDto, id: string, time: number): Promise<Buffer> {
++    await this.requireAccess({ auth, permission: Permission.AssetView, ids: [id] });
++    const asset = await this.assetRepository.getForVideo(id);
++    if (!asset) {
++      throw new NotFoundException('Asset not found or asset is not a video');
++    }
++
++    const key = `${id}:${asset.updatedAt.toISOString()}:${time}`;
++    const cached = this.videoPreviews.get(key);
++    if (cached) {
++      return cached;
++    }
++    const active = this.activeVideoPreviews.get(key);
++    if (active) {
++      return active;
++    }
++    if (this.activeVideoPreviews.size >= MAX_ACTIVE_VIDEO_PREVIEWS) {
++      throw new ServiceUnavailableException('Video preview workers are busy');
++    }
++
++    const preview = this.mediaRepository
++      .getVideoPreview(asset.originalPath, time)
++      .then((image) => {
++        if (!image) {
++          throw new NotFoundException('Video frame is not available');
++        }
++        this.videoPreviews.set(key, image);
++        if (this.videoPreviews.size > MAX_CACHED_VIDEO_PREVIEWS) {
++          this.videoPreviews.delete(this.videoPreviews.keys().next().value!);
++        }
++        return image;
++      })
++      .finally(() => this.activeVideoPreviews.delete(key));
++    this.activeVideoPreviews.set(key, preview);
++    return preview;
++  }
++
++  async getVideoPreviewSheet(auth: AuthDto, id: string) {
++    await this.requireAccess({ auth, permission: Permission.AssetView, ids: [id] });
++    const asset = await this.assetRepository.getById(id, { files: true });
++    if (!asset || asset.type !== AssetType.Video) {
++      throw new NotFoundException('Asset not found or asset is not a video');
++    }
++    const layout = getVideoPreviewSheetLayout(asset.duration);
++    if (!layout || asset.isOffline || asset.deletedAt) {
++      return;
++    }
++    const path = StorageCore.getVideoPreviewSheetPath(asset);
++    if (
++      asset.files?.some((file) => file.type === AssetFileType.VideoPreviewSheet && file.path === path) &&
++      (await this.storageRepository.checkFileExists(path))
++    ) {
++      return {
++        layout,
++        file: new ImmichFileResponse({
++          path,
++          contentType: 'image/jpeg',
++          cacheControl: CacheControl.PrivateWithoutCache,
++        }),
++      };
++    }
++    await this.jobRepository.queue({ name: JobName.AssetGenerateVideoPreviewSheet, data: { id } });
++  }
++
+   async bulkUploadCheck(auth: AuthDto, dto: AssetBulkUploadCheckDto): Promise<AssetBulkUploadCheckResponseDto> {
+     const checksums: Buffer[] = dto.assets.map((asset) => fromChecksum(asset.checksum));
+     const results = await this.assetRepository.getByChecksums(auth.user.id, checksums);
+diff --git a/server/src/services/asset.service.spec.ts b/server/src/services/asset.service.spec.ts
+index 1a3c70861c88090f0e02e0dfa5712e0151d426aa..0df308e5a205706404851909c262d7ae500b31d3 100755
+--- a/server/src/services/asset.service.spec.ts
++++ b/server/src/services/asset.service.spec.ts
+@@ -801,6 +801,87 @@ describe(AssetService.name, () => {
+     });
+   });
+ 
++  describe('getChapters', () => {
++    const id = 'asset-1';
++    const chapters = [{ startTime: 0, endTime: 5, title: 'Intro' }];
++
++    it('returns chapters for an asset owner', async () => {
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([id]));
++      mocks.asset.getMetadataByKey.mockResolvedValue({
++        key: AssetMetadataKey.VideoChapters,
++        value: { chapters },
++        updatedAt: new Date(),
++      });
++      await expect(sut.getChapters(authStub.admin, id)).resolves.toEqual(chapters);
++      expect(mocks.asset.getMetadataByKey).toHaveBeenCalledWith(id, AssetMetadataKey.VideoChapters);
++    });
++
++    it.each([undefined, { chapters: [] }, { chapters: [{ startTime: 'bad' }] }])(
++      'returns no chapters for absent or malformed chapter metadata: %s',
++      async (value) => {
++        mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([id]));
++        mocks.asset.getMetadataByKey.mockResolvedValue(
++          value
++            ? {
++                key: AssetMetadataKey.VideoChapters,
++                value,
++                updatedAt: new Date(),
++              }
++            : undefined,
++        );
++        await expect(sut.getChapters(authStub.admin, id)).resolves.toEqual([]);
++      },
++    );
++
++    it('allows chapters through a shared link even when EXIF and downloads are disabled', async () => {
++      const auth = {
++        ...authStub.adminSharedLink,
++        sharedLink: {
++          ...authStub.adminSharedLink.sharedLink,
++          showExif: false,
++          allowDownload: false,
++        },
++      };
++      mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set([id]));
++      mocks.asset.getMetadataByKey.mockResolvedValue({
++        key: AssetMetadataKey.VideoChapters,
++        value: { chapters },
++        updatedAt: new Date(),
++      });
++      await expect(sut.getChapters(auth, id)).resolves.toEqual(chapters);
++      expect(mocks.access.asset.checkSharedLinkAccess).toHaveBeenCalledWith(auth.sharedLink.id, new Set([id]));
++      expect(mocks.access.asset.checkOwnerAccess).not.toHaveBeenCalled();
++    });
++
++    it.each([authStub.admin, authStub.adminSharedLink])('rejects unauthorized asset access', async (auth) => {
++      await expect(sut.getChapters(auth, id)).rejects.toBeInstanceOf(BadRequestException);
++      expect(mocks.asset.getMetadataByKey).not.toHaveBeenCalled();
++    });
++  });
++
++  describe('read-only chapters', () => {
++    it('rejects deleting chapter metadata', async () => {
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['asset-1']));
++      await expect(sut.deleteMetadataByKey(authStub.admin, 'asset-1', AssetMetadataKey.VideoChapters)).rejects.toThrow(
++        'Embedded video chapters are read-only',
++      );
++      expect(mocks.asset.deleteMetadataByKey).not.toHaveBeenCalled();
++    });
++
++    it('rejects bulk deleting chapter metadata before deleting any items', async () => {
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['asset-1']));
++      await expect(
++        sut.deleteBulkMetadata(authStub.admin, {
++          items: [
++            { assetId: 'asset-1', key: 'custom' },
++            { assetId: 'asset-1', key: AssetMetadataKey.VideoChapters },
++          ],
++        }),
++      ).rejects.toThrow('Embedded video chapters are read-only');
++      expect(mocks.asset.deleteBulkMetadata).not.toHaveBeenCalled();
++    });
++  });
++
+   describe('getOcr', () => {
+     it('should require asset read permission', async () => {
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
+diff --git a/server/src/services/asset.service.ts b/server/src/services/asset.service.ts
+index ce1834aa897dd266c628e18b3839d2a2ce0ed8be..6627fc7b4e1900633d5709639e13da32fe797719 100644
+--- a/server/src/services/asset.service.ts
++++ b/server/src/services/asset.service.ts
+@@ -4,6 +4,7 @@ import { DateTime, Duration } from 'luxon';
+ import { ASSET_VISIBILITY_DEPENDENT_PATHS } from 'src/constants.js';
+ import type { AssetFile } from 'src/database.js';
+ import { OnJob } from 'src/decorators.js';
++import { AssetChapterResponseDto, AssetChapterSchema } from 'src/dtos/asset-chapters.dto.js';
+ import { AssetResponseDto, SanitizedAssetResponseDto, mapAsset } from 'src/dtos/asset-response.dto.js';
+ import {
+   AssetBulkDeleteDto,
+@@ -30,6 +31,7 @@ import {
+ import { AssetOcrResponseDto } from 'src/dtos/ocr.dto.js';
+ import {
+   AssetFileType,
++  AssetMetadataKey,
+   AssetStatus,
+   AssetType,
+   AssetVisibility,
+@@ -433,6 +435,13 @@ export class AssetService extends BaseService {
+     return this.assetRepository.getMetadata(id);
+   }
+ 
++  async getChapters(auth: AuthDto, id: string): Promise<AssetChapterResponseDto[]> {
++    await this.requireAccess({ auth, permission: Permission.AssetRead, ids: [id] });
++    const metadata = await this.assetRepository.getMetadataByKey(id, AssetMetadataKey.VideoChapters);
++    const result = AssetChapterSchema.array().safeParse(metadata?.value.chapters ?? []);
++    return result.success ? result.data : [];
++  }
++
+   async getOcr(auth: AuthDto, id: string): Promise<AssetOcrResponseDto[]> {
+     await this.requireAccess({ auth, permission: Permission.AssetRead, ids: [id] });
+     const ocr = await this.ocrRepository.getByAssetId(id);
+@@ -456,6 +465,7 @@ export class AssetService extends BaseService {
+ 
+     const uniqueKeys = new Set<string>();
+     for (const item of dto.items) {
++      this.requireWritableMetadata(item.key);
+       const key = `(${item.assetId}, ${item.key})`;
+       if (uniqueKeys.has(key)) {
+         throw new BadRequestException(`Duplicate items are not allowed: "${key}"`);
+@@ -472,6 +482,7 @@ export class AssetService extends BaseService {
+ 
+     const uniqueKeys = new Set<string>();
+     for (const { key } of dto.items) {
++      this.requireWritableMetadata(key);
+       if (uniqueKeys.has(key)) {
+         throw new BadRequestException(`Duplicate items are not allowed: "${key}"`);
+       }
+@@ -494,16 +505,26 @@ export class AssetService extends BaseService {
+ 
+   async deleteMetadataByKey(auth: AuthDto, id: string, key: string): Promise<void> {
+     await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: [id] });
++    this.requireWritableMetadata(key);
+     await this.assetRepository.deleteMetadataByKey(id, key);
+     this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.asset({ id })] });
+   }
+ 
+   async deleteBulkMetadata(auth: AuthDto, dto: AssetMetadataBulkDeleteDto) {
+     await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: dto.items.map((item) => item.assetId) });
++    for (const { key } of dto.items) {
++      this.requireWritableMetadata(key);
++    }
+     await this.assetRepository.deleteBulkMetadata(dto.items);
+     this.resourceRepository.send({ userIds: [auth.user.id], changed: [Resource.assets()] });
+   }
+ 
++  private requireWritableMetadata(key: string) {
++    if (key === AssetMetadataKey.VideoChapters) {
++      throw new BadRequestException('Embedded video chapters are read-only');
++    }
++  }
++
+   async run(auth: AuthDto, dto: AssetJobsDto) {
+     await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: dto.assetIds });
+ 
+diff --git a/server/src/services/hls.service.spec.ts b/server/src/services/hls.service.spec.ts
+index 3b13dc15bf28b34db99f6140d878b46a77f53018..3c89c312ed96b6f0aaa56969d1bad54a4e460cb3 100644
+--- a/server/src/services/hls.service.spec.ts
++++ b/server/src/services/hls.service.spec.ts
+@@ -1,5 +1,6 @@
+ import { BadRequestException, NotFoundException } from '@nestjs/common';
+-import { HlsVideoResolution, VideoCodec } from 'src/enum.js';
++import { HLS_ORIGINAL_VARIANT_INDEX } from 'src/constants.js';
++import { Av1Profile, ColorTransfer, HlsVideoResolution, VideoCodec } from 'src/enum.js';
+ import { HlsService } from 'src/services/hls.service.js';
+ import { eiffelTower, mjpegAvi, train, waterfall } from 'test/fixtures/media.stub.js';
+ import { factory } from 'test/small.factory.js';
+@@ -249,6 +250,70 @@ ${sessionId}/13/playlist.m3u8
+ ${sessionId}/14/playlist.m3u8
+ `;
+ 
++const eiffelOriginalStream = `#EXT-X-STREAM-INF:BANDWIDTH=5779676,RESOLUTION=1080x1920,CODECS="avc1.640028,mp4a.40.2",VIDEO-RANGE=SDR,FRAME-RATE=24.910,STABLE-VARIANT-ID="original"
++${sessionId}/${HLS_ORIGINAL_VARIANT_INDEX}/playlist.m3u8
++`;
++
++const waterfallOriginalStream = `#EXT-X-STREAM-INF:BANDWIDTH=47910915,RESOLUTION=2160x3840,CODECS="hvc1.1.6.L156.B0,mp4a.40.2",VIDEO-RANGE=SDR,FRAME-RATE=29.830,STABLE-VARIANT-ID="original"
++${sessionId}/${HLS_ORIGINAL_VARIANT_INDEX}/playlist.m3u8
++`;
++
++const eiffelExpectedOriginalPlaylist = `#EXTM3U
++#EXT-X-VERSION:7
++#EXT-X-INDEPENDENT-SEGMENTS
++#EXT-X-TARGETDURATION:5
++#EXT-X-MEDIA-SEQUENCE:0
++#EXT-X-PLAYLIST-TYPE:VOD
++#EXT-X-MAP:URI="init.mp4"
++#EXTINF:5.138911,
++seg_0.m4s
++#EXTINF:5.138911,
++seg_1.m4s
++#EXTINF:3.171667,
++seg_2.m4s
++#EXTINF:1.967244,
++seg_3.m4s
++#EXTINF:1.726356,
++seg_4.m4s
++#EXTINF:3.412556,
++seg_5.m4s
++#EXTINF:1.806500,
++seg_6.m4s
++#EXT-X-ENDLIST
++`;
++
++const waterfallExpectedOriginalPlaylist = `#EXTM3U
++#EXT-X-VERSION:7
++#EXT-X-INDEPENDENT-SEGMENTS
++#EXT-X-TARGETDURATION:1
++#EXT-X-MEDIA-SEQUENCE:0
++#EXT-X-PLAYLIST-TYPE:VOD
++#EXT-X-MAP:URI="init.mp4"
++#EXTINF:0.999856,
++seg_0.m4s
++#EXTINF:0.999856,
++seg_1.m4s
++#EXTINF:0.999856,
++seg_2.m4s
++#EXTINF:0.999856,
++seg_3.m4s
++#EXTINF:0.999867,
++seg_4.m4s
++#EXTINF:0.999856,
++seg_5.m4s
++#EXTINF:0.999856,
++seg_6.m4s
++#EXTINF:1.058400,
++seg_7.m4s
++#EXTINF:1.001189,
++seg_8.m4s
++#EXTINF:1.000244,
++seg_9.m4s
++#EXTINF:0.299878,
++seg_10.m4s
++#EXT-X-ENDLIST
++`;
++
+ describe(HlsService.name, () => {
+   let sut: HlsService;
+   let mocks: ServiceMocks;
+@@ -271,7 +336,7 @@ describe(HlsService.name, () => {
+     ];
+ 
+     const setup = (
+-      asset: typeof eiffelTower | typeof waterfall | typeof mjpegAvi,
++      asset: NonNullable<Awaited<ReturnType<typeof mocks.videoStream.getForMainPlaylist>>>,
+       videoCodecs?: VideoCodec[],
+       resolutions?: HlsVideoResolution[],
+     ) => {
+@@ -293,17 +358,79 @@ describe(HlsService.name, () => {
+ 
+     it('offers AV1, HEVC, and H.264 when AV1 is configured and the accelerator supports it', async () => {
+       setup(eiffelTower, allCodecs);
+-      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(eiffelExpectedMasterAv1);
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(eiffelExpectedMasterAv1 + eiffelOriginalStream);
+     });
+ 
+     it('omits AV1 when it is not in the configured codecs', async () => {
+       setup(eiffelTower);
+-      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(eiffelExpectedMasterNoAv1);
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(eiffelExpectedMasterNoAv1 + eiffelOriginalStream);
+     });
+ 
+     it('offers every resolution up to the source and derives 4K codec levels (waterfall, 4K, 29.83fps)', async () => {
+       setup(waterfall, allCodecs, allResolutions);
+-      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(waterfallExpectedMasterAv1);
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(
++        waterfallExpectedMasterAv1 + waterfallOriginalStream,
++      );
++    });
++
++    it('offers Original when no encoded rendition is configured', async () => {
++      setup(eiffelTower, [], []);
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toBe(`#EXTM3U
++#EXT-X-VERSION:7
++#EXT-X-INDEPENDENT-SEGMENTS
++${eiffelOriginalStream}`);
++    });
++
++    it('describes HDR10 Original', async () => {
++      setup({
++        ...waterfall,
++        videoStream: { ...waterfall.videoStream, colorTransfer: ColorTransfer.Smpte2084 },
++      });
++
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toContain('VIDEO-RANGE=PQ');
++    });
++
++    it('describes AV1 Original', async () => {
++      setup({
++        ...eiffelTower,
++        videoStream: {
++          ...eiffelTower.videoStream,
++          codecName: VideoCodec.Av1,
++          profile: Av1Profile.Main,
++          level: 8,
++          pixelFormat: 'yuv420p10le',
++        },
++      });
++
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toContain(
++        'CODECS="av01.0.08M.10,mp4a.40.2",VIDEO-RANGE=SDR',
++      );
++    });
++
++    it('describes Dolby Vision Original', async () => {
++      setup(train);
++
++      await expect(sut.getMainPlaylist(auth, assetId)).resolves.toContain(
++        'CODECS="hvc1.2.4.L123.B0,mp4a.40.2",SUPPLEMENTAL-CODECS="dvh1.08.05/db4h",VIDEO-RANGE=HLG',
++      );
++    });
++
++    it('omits Original when the stream does not start with a keyframe', async () => {
++      const asset = {
++        ...eiffelTower,
++        packets: {
++          ...eiffelTower.packets,
++          keyframeAccDuration: [
++            eiffelTower.packets.keyframeAccDuration[0] + 1,
++            ...eiffelTower.packets.keyframeAccDuration.slice(1),
++          ],
++        },
++      };
++      setup(asset, allCodecs, allResolutions);
++
++      const playlist = await sut.getMainPlaylist(auth, assetId);
++      expect(playlist).toContain('#EXT-X-INDEPENDENT-SEGMENTS');
++      expect(playlist).not.toContain('STABLE-VARIANT-ID="original"');
+     });
+ 
+     it('derives the frame rate from a time base whose numerator is not 1 (MJPEG AVI, 33333/1000000)', async () => {
+@@ -340,6 +467,50 @@ describe(HlsService.name, () => {
+       await expect(sut.getMediaPlaylist(auth, assetId, sessionId, 0)).resolves.toBe(playlist);
+     });
+ 
++    const originalFixtures = [
++      { data: eiffelTower, playlist: eiffelExpectedOriginalPlaylist },
++      { data: waterfall, playlist: waterfallExpectedOriginalPlaylist },
++    ];
++
++    it.each(originalFixtures)(
++      'matches FFmpeg for the Original stream from $data.originalPath',
++      async ({ data, playlist }) => {
++        mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([assetId]));
++        mocks.videoStream.getForMediaPlaylist.mockResolvedValue(data);
++        await expect(sut.getMediaPlaylist(auth, assetId, sessionId, HLS_ORIGINAL_VARIANT_INDEX)).resolves.toBe(
++          playlist,
++        );
++      },
++    );
++
++    it('prewarms Original at the keyframe segment containing the hinted position', async () => {
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([assetId]));
++      mocks.videoStream.getForMediaPlaylist.mockResolvedValue(eiffelTower);
++      await sut.getMediaPlaylist(auth, assetId, sessionId, HLS_ORIGINAL_VARIANT_INDEX, 10.5);
++      expect(mocks.websocket.serverSend).toHaveBeenCalledWith('HlsSegmentRequest', {
++        sessionId,
++        assetId,
++        variantIndex: HLS_ORIGINAL_VARIANT_INDEX,
++        segmentIndex: 2,
++      });
++    });
++
++    it('does not carry segment numbers over between Original and encoded variants', async () => {
++      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([assetId]));
++      mocks.videoStream.getSession.mockResolvedValue({ id: sessionId, assetId } as never);
++      mocks.storage.checkFileExists.mockResolvedValue(true);
++      await sut.getSegment(auth, assetId, sessionId, 1, 'seg_5.m4s');
++      mocks.videoStream.getForMediaPlaylist.mockResolvedValue(eiffelTower);
++      await sut.getMediaPlaylist(auth, assetId, sessionId, HLS_ORIGINAL_VARIANT_INDEX);
++      expect(mocks.websocket.serverSend).not.toHaveBeenCalledWith('HlsSegmentRequest', expect.anything());
++      await sut.getSegment(auth, assetId, sessionId, HLS_ORIGINAL_VARIANT_INDEX, 'init.mp4');
++      expect(mocks.websocket.serverSend).toHaveBeenLastCalledWith('HlsHeartbeat', {
++        sessionId,
++        variantIndex: HLS_ORIGINAL_VARIANT_INDEX,
++        segmentIndex: 0,
++      });
++    });
++
+     it('throws NotFoundException when the session/asset cannot be loaded', async () => {
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([assetId]));
+       await expect(sut.getMediaPlaylist(auth, assetId, sessionId, 0)).rejects.toBeInstanceOf(NotFoundException);
+diff --git a/server/src/services/hls.service.ts b/server/src/services/hls.service.ts
+index ef4a76fc0c35d779839f9dcf1e8f729ffabe58d6..bb512bee615b4d7dda13aaed092f9d20dff52b1e 100644
+--- a/server/src/services/hls.service.ts
++++ b/server/src/services/hls.service.ts
+@@ -1,7 +1,13 @@
+ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+ import { constants } from 'node:fs';
+ import { join } from 'node:path';
+-import { HLS_SEGMENT_DURATION, HLS_SEGMENT_FILENAME_REGEX, HLS_VARIANTS, HLS_VERSION } from 'src/constants.js';
++import {
++  HLS_ORIGINAL_VARIANT_INDEX,
++  HLS_SEGMENT_DURATION,
++  HLS_SEGMENT_FILENAME_REGEX,
++  HLS_VARIANTS,
++  HLS_VERSION,
++} from 'src/constants.js';
+ import { StorageCore } from 'src/cores/storage.core.js';
+ import { OnEvent } from 'src/decorators.js';
+ import { AuthDto } from 'src/dtos/auth.dto.js';
+@@ -9,12 +15,14 @@ import { ConfigFFmpegDto } from 'src/dtos/config.dto.js';
+ import { CacheControl, ImmichWorker, Permission } from 'src/enum.js';
+ import type { ArgOf } from 'src/repositories/event.repository.js';
+ import { BaseService } from 'src/services/base.service.js';
+-import type { VideoPacketInfo, VideoStreamInfo } from 'src/types.js';
++import type { AudioStreamInfo, VideoPacketInfo, VideoStreamInfo } from 'src/types.js';
+ import { PendingEvents } from 'src/utils/event.js';
+ import { ImmichFileResponse } from 'src/utils/file.js';
++import { getHlsOriginalStream } from 'src/utils/hls.js';
+ import { getCodecString, getOutputSize } from 'src/utils/media.js';
+ 
+ type AssetWithStreamInfo = {
++  audioStream: AudioStreamInfo | null;
+   videoStream: VideoStreamInfo & { timeBase: number; timeBaseNum: number };
+   packets: VideoPacketInfo;
+ };
+@@ -79,6 +87,17 @@ export class HlsService extends BaseService {
+       throw new NotFoundException('Asset not found or metadata not yet ready for streaming');
+     }
+ 
++    if (variantIndex === HLS_ORIGINAL_VARIANT_INDEX) {
++      const original = getHlsOriginalStream(asset.videoStream, asset.audioStream, asset.packets);
++      if (!original) {
++        throw new NotFoundException('Original stream is not available for this asset');
++      }
++      const hintedSegment =
++        position === undefined ? undefined : this.originalPositionToSegmentIndex(original.durations, position);
++      this.prewarmVariant(assetId, sessionId, variantIndex, hintedSegment);
++      return this.formatMediaPlaylist(original.targetDuration, original.durations);
++    }
++
+     const segmentation = this.getSegmentation(asset);
+     const hintedSegment = position === undefined ? undefined : this.positionToSegmentIndex(segmentation, position);
+     this.prewarmVariant(assetId, sessionId, variantIndex, hintedSegment);
+@@ -150,6 +169,17 @@ export class HlsService extends BaseService {
+         `${sessionId}/${i}/playlist.m3u8`,
+       );
+     }
++    const original = getHlsOriginalStream(asset.videoStream, asset.audioStream, asset.packets);
++    if (original) {
++      const { width, height } = getOutputSize(asset.videoStream, sourceResolution);
++      const supplementalCodecs = original.supplementalCodecs
++        ? `,SUPPLEMENTAL-CODECS="${original.supplementalCodecs}"`
++        : '';
++      lines.push(
++        `#EXT-X-STREAM-INF:BANDWIDTH=${Math.round(original.bitrate * 1.1)},RESOLUTION=${width}x${height},CODECS="${original.codecs}"${supplementalCodecs},VIDEO-RANGE=${original.videoRange},FRAME-RATE=${roundedFps},STABLE-VARIANT-ID="original"`,
++        `${sessionId}/${HLS_ORIGINAL_VARIANT_INDEX}/playlist.m3u8`,
++      );
++    }
+     lines.push('');
+ 
+     if (lines.length === 4) {
+@@ -170,25 +200,41 @@ export class HlsService extends BaseService {
+     return Math.min(Math.max(Math.floor(position / segmentDuration), 0), segmentCount - 1);
+   }
+ 
++  private originalPositionToSegmentIndex(durations: number[], position: number) {
++    let end = 0;
++    for (const [index, duration] of durations.entries()) {
++      end += duration;
++      if (position < end) {
++        return index;
++      }
++    }
++    return durations.length - 1;
++  }
++
+   private generateMediaPlaylist({ packets }: AssetWithStreamInfo, segmentation: Segmentation) {
+     const { fps, framesPerSegment, segmentCount, segmentDuration: fullSegmentDuration } = segmentation;
+     const lastSegmentFrames = packets.outputFrames - framesPerSegment * (segmentCount - 1);
+     const lastSegmentDuration = lastSegmentFrames / fps;
+ 
++    const durations = Array.from({ length: segmentCount - 1 }, () => fullSegmentDuration);
++    return this.formatMediaPlaylist(HLS_SEGMENT_DURATION, [...durations, lastSegmentDuration]);
++  }
++
++  private formatMediaPlaylist(targetDuration: number, durations: number[]) {
+     const lines = [
+       '#EXTM3U',
+       `#EXT-X-VERSION:${HLS_VERSION}`,
+       '#EXT-X-INDEPENDENT-SEGMENTS',
+-      `#EXT-X-TARGETDURATION:${HLS_SEGMENT_DURATION}`,
++      `#EXT-X-TARGETDURATION:${targetDuration}`,
+       '#EXT-X-MEDIA-SEQUENCE:0',
+       '#EXT-X-PLAYLIST-TYPE:VOD',
+       '#EXT-X-MAP:URI="init.mp4"',
+     ];
+ 
+-    for (let i = 0; i < segmentCount - 1; i++) {
+-      lines.push(`#EXTINF:${fullSegmentDuration.toFixed(6)},`, `seg_${i}.m4s`);
++    for (const [index, duration] of durations.entries()) {
++      lines.push(`#EXTINF:${duration.toFixed(6)},`, `seg_${index}.m4s`);
+     }
+-    lines.push(`#EXTINF:${lastSegmentDuration.toFixed(6)},`, `seg_${segmentCount - 1}.m4s`, '#EXT-X-ENDLIST', '');
++    lines.push('#EXT-X-ENDLIST', '');
+ 
+     return lines.join('\n');
+   }
+@@ -199,7 +245,12 @@ export class HlsService extends BaseService {
+       return;
+     }
+ 
+-    const nextSegment = session && session.lastRequestedSegment !== null ? session.lastRequestedSegment + 1 : undefined;
++    const hasMatchingSegments =
++      (session?.lastVariantIndex === HLS_ORIGINAL_VARIANT_INDEX) === (variantIndex === HLS_ORIGINAL_VARIANT_INDEX);
++    const nextSegment =
++      hasMatchingSegments && session && session.lastRequestedSegment !== null
++        ? session.lastRequestedSegment + 1
++        : undefined;
+     const segmentIndex = hintedSegment ?? nextSegment;
+     if (segmentIndex !== undefined) {
+       this.websocketRepository.serverSend('HlsSegmentRequest', { sessionId, assetId, variantIndex, segmentIndex });
+@@ -233,6 +284,9 @@ export class HlsService extends BaseService {
+ 
+     if (session.lastVariantIndex !== null && session.lastVariantIndex !== variantIndex) {
+       this.pendingSegments.rejectByPrefix(`${id}:${session.lastVariantIndex}:`, 'Variant changed');
++      if ((session.lastVariantIndex === HLS_ORIGINAL_VARIANT_INDEX) !== (variantIndex === HLS_ORIGINAL_VARIANT_INDEX)) {
++        session.lastRequestedSegment = null;
++      }
+     }
+     session.lastVariantIndex = variantIndex;
+     return session;
+diff --git a/server/src/services/job.service.ts b/server/src/services/job.service.ts
+index 52a5dc55534835e82e2c6092cc6a4fbee5bed615..5b8a04dd4b65dc5efef6799f69881b83d8851f97 100644
+--- a/server/src/services/job.service.ts
++++ b/server/src/services/job.service.ts
+@@ -33,6 +33,9 @@ const asJobItem = (dto: JobCreateDto): JobItem => {
+     case ManualJobName.BackupDatabase: {
+       return { name: JobName.DatabaseBackup };
+     }
++    case ManualJobName.VideoPreviewSheets: {
++      return { name: JobName.AssetGenerateVideoPreviewSheetsQueueAll };
++    }
+ 
+     case ManualJobName.IntegrityMissingFiles: {
+       return { name: JobName.IntegrityMissingFilesQueueAll };
+diff --git a/server/src/services/media.service.ts b/server/src/services/media.service.ts
+index 5a4bf60a1c7803c8eb1eccec457cab5c3a9a806c..e88dfb246851880ea8a1439a69035cefa60af30d 100644
+--- a/server/src/services/media.service.ts
++++ b/server/src/services/media.service.ts
+@@ -45,6 +45,7 @@ import { BaseConfig, ThumbnailConfig } from 'src/utils/media.js';
+ import { mimeTypes } from 'src/utils/mime-types.js';
+ import { batched, clamp } from 'src/utils/misc.js';
+ import { getOutputDimensions } from 'src/utils/transform.js';
++import { getVideoPreviewSheetLayout } from 'src/utils/video-preview-sheet.js';
+ 
+ interface UpsertFileOptions {
+   assetId: string;
+@@ -234,6 +235,10 @@ export class MediaService extends BaseService {
+       await this.assetRepository.update({ id: asset.id, thumbhash });
+     }
+ 
++    if (asset.type === AssetType.Video) {
++      await this.jobRepository.queue({ name: JobName.AssetGenerateVideoPreviewSheet, data: { id } });
++    }
++
+     return JobStatus.Success;
+   }
+ 
+@@ -574,6 +579,71 @@ export class MediaService extends BaseService {
+     return JobStatus.Success;
+   }
+ 
++  @OnJob({ name: JobName.AssetGenerateVideoPreviewSheetsQueueAll, queue: QueueName.VideoConversion })
++  async handleQueueVideoPreviewSheets(): Promise<JobStatus> {
++    for await (const assets of batched(this.assetJobRepository.streamForVideoPreviewSheets())) {
++      await this.jobRepository.queueAll(
++        assets.map(({ id }) => ({ name: JobName.AssetGenerateVideoPreviewSheet, data: { id } })),
++      );
++    }
++    return JobStatus.Success;
++  }
++
++  @OnJob({ name: JobName.AssetGenerateVideoPreviewSheet, queue: QueueName.VideoConversion })
++  async handleVideoPreviewSheet({ id }: JobOf<JobName.AssetGenerateVideoPreviewSheet>): Promise<JobStatus> {
++    const asset = await this.assetRepository.getById(id, { files: true });
++    if (!asset || asset.type !== AssetType.Video || asset.isOffline || asset.deletedAt) {
++      return JobStatus.Skipped;
++    }
++    const layout = getVideoPreviewSheetLayout(asset.duration);
++    if (!layout) {
++      return JobStatus.Skipped;
++    }
++    const path = StorageCore.getVideoPreviewSheetPath(asset);
++    const existing = getAssetFile(asset.files ?? [], AssetFileType.VideoPreviewSheet, { isEdited: false });
++    if (existing?.path === path && (await this.storageRepository.checkFileExists(path))) {
++      return JobStatus.Skipped;
++    }
++
++    const encodedVideo = getAssetFile(asset.files ?? [], AssetFileType.EncodedVideo, { isEdited: false });
++    let jpeg: Buffer;
++    try {
++      jpeg = await this.mediaRepository.generateVideoPreviewSheet(encodedVideo?.path ?? asset.originalPath, layout);
++    } catch (error) {
++      if (!encodedVideo) {
++        throw error;
++      }
++      jpeg = await this.mediaRepository.generateVideoPreviewSheet(asset.originalPath, layout);
++    }
++    if (jpeg.length === 0) {
++      return JobStatus.Skipped;
++    }
++    const latest = await this.assetRepository.getById(id);
++    if (!latest || latest.deletedAt || path !== StorageCore.getVideoPreviewSheetPath(latest)) {
++      return JobStatus.Skipped;
++    }
++
++    this.storageCore.ensureFolders(path);
++    const temporaryPath = `${path}.${this.cryptoRepository.randomUUID()}.tmp`;
++    try {
++      await this.storageRepository.createOrOverwriteFile(temporaryPath, jpeg);
++      await this.storageRepository.rename(temporaryPath, path);
++    } catch (error) {
++      await this.storageRepository.unlink(temporaryPath);
++      throw error;
++    }
++    try {
++      await this.assetRepository.upsertFile({ assetId: id, type: AssetFileType.VideoPreviewSheet, path });
++    } catch (error) {
++      await this.storageRepository.unlink(path);
++      throw error;
++    }
++    if (existing && existing.path !== path) {
++      await this.jobRepository.queue({ name: JobName.FileDelete, data: { files: [existing.path] } });
++    }
++    return JobStatus.Success;
++  }
++
+   @OnJob({ name: JobName.AssetEncodeVideo, queue: QueueName.VideoConversion })
+   async handleVideoConversion({ id }: JobOf<JobName.AssetEncodeVideo>): Promise<JobStatus> {
+     const asset = await this.assetJobRepository.getForVideoConversion(id);
+diff --git a/server/src/services/metadata.service.spec.ts b/server/src/services/metadata.service.spec.ts
+index b455e022c0447ef3232e0ad2d809829c32a83686..bd2829a46fd30515059af89913e0764f9c767760 100644
+--- a/server/src/services/metadata.service.spec.ts
++++ b/server/src/services/metadata.service.spec.ts
+@@ -7,6 +7,7 @@ import { StorageCore, ThumbnailPathEntity } from 'src/cores/storage.core.js';
+ import { defaults } from 'src/dtos/config.dto.js';
+ import {
+   AssetFileType,
++  AssetMetadataKey,
+   AssetType,
+   AssetVisibility,
+   ChecksumAlgorithm,
+@@ -172,6 +173,7 @@ describe(MetadataService.name, () => {
+     beforeEach(() => {
+       const time = new Date('2022-01-01T00:00:00.000Z');
+       const timeMs = time.valueOf();
++      mocks.asset.upsertMetadata.mockResolvedValue([]);
+       mocks.storage.stat.mockResolvedValue({
+         size: 123_456,
+         mtime: time,
+@@ -180,6 +182,35 @@ describe(MetadataService.name, () => {
+       } as Stats);
+     });
+ 
++    it('persists embedded chapters and replaces them when chapters are removed', async () => {
++      const asset = AssetFactory.create({ type: AssetType.Video });
++      const chapters = [{ startTime: 1.25, endTime: 3, title: 'Intro' }];
++      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
++      mocks.asset.upsertMetadata.mockResolvedValue([]);
++      mocks.media.probe.mockResolvedValue({ ...videoInfoStub.videoStreamH264, chapters });
++
++      await sut.handleMetadataExtraction({ id: asset.id });
++
++      expect(mocks.asset.upsertMetadata).toHaveBeenLastCalledWith(asset.id, [
++        { key: AssetMetadataKey.VideoChapters, value: { chapters } },
++      ]);
++
++      mocks.media.probe.mockResolvedValue({ ...videoInfoStub.videoStreamH264, chapters: [] });
++      mockReadTags();
++      await sut.handleMetadataExtraction({ id: asset.id });
++
++      expect(mocks.asset.upsertMetadata).toHaveBeenLastCalledWith(asset.id, [
++        { key: AssetMetadataKey.VideoChapters, value: { chapters: [] } },
++      ]);
++    });
++
++    it('does not store video chapters for images', async () => {
++      const asset = AssetFactory.create({ type: AssetType.Image });
++      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
++      await sut.handleMetadataExtraction({ id: asset.id });
++      expect(mocks.asset.upsertMetadata).not.toHaveBeenCalled();
++    });
++
+     it('should handle an asset that could not be found', async () => {
+       mocks.assetJob.getForMetadataExtraction.mockResolvedValue(void 0);
+ 
+diff --git a/server/src/services/metadata.service.ts b/server/src/services/metadata.service.ts
+index eeb58923d4004eeb28c6ef1d420a26f4648779dd..4d10547bfaa42a4921f26e090bd17d7d783b6585 100644
+--- a/server/src/services/metadata.service.ts
++++ b/server/src/services/metadata.service.ts
+@@ -11,6 +11,7 @@ import { Asset, AssetFile } from 'src/database.js';
+ import { OnEvent, OnJob } from 'src/decorators.js';
+ import {
+   AssetFileType,
++  AssetMetadataKey,
+   AssetType,
+   AssetVisibility,
+   ChecksumAlgorithm,
+@@ -243,7 +244,7 @@ export class MetadataService extends BaseService {
+       // The EXIF dimensions of RAW files are unreliable as they can hold the size of a preview or padding
+       isRaw ? this.mediaRepository.getImageMetadata(asset.originalPath).catch(() => null) : null,
+     ]);
+-    const { tags: exifTags, audio, video, packets, format } = exifResult;
++    const { tags: exifTags, audio, video, packets, format, chapters } = exifResult;
+     this.logger.verbose('Exif Tags', exifTags);
+ 
+     const dates = this.getDates(asset, exifTags, stats);
+@@ -374,6 +375,12 @@ export class MetadataService extends BaseService {
+ 
+     const tasks = new Tasks();
+ 
++    if (asset.type === AssetType.Video) {
++      tasks.push(() =>
++        this.assetRepository.upsertMetadata(asset.id, [{ key: AssetMetadataKey.VideoChapters, value: { chapters } }]),
++      );
++    }
++
+     tasks.push(
+       () =>
+         this.assetRepository.update({
+@@ -614,6 +621,7 @@ export class MetadataService extends BaseService {
+       video: videoResult?.video,
+       packets: videoResult?.packets,
+       format: videoResult?.format ?? null,
++      chapters: videoResult?.chapters ?? [],
+     };
+   }
+ 
+@@ -1108,7 +1116,7 @@ export class MetadataService extends BaseService {
+   }
+ 
+   private async getVideoTags(originalPath: string) {
+-    const { videoStreams, audioStreams, format } = await this.mediaRepository.probe(originalPath);
++    const { videoStreams, audioStreams, format, chapters } = await this.mediaRepository.probe(originalPath);
+     const video = videoStreams[0];
+     const audio = audioStreams[0];
+     const packets = video?.timeBase ? await this.mediaRepository.probePackets(originalPath, video.index) : null;
+@@ -1147,7 +1155,7 @@ export class MetadataService extends BaseService {
+       tags.Duration = format.duration;
+     }
+ 
+-    return { tags, audio, video, packets, format };
++    return { tags, audio, video, packets, format, chapters };
+   }
+ 
+   private getHeifOrientation(exifTags: ImmichTags): ExifOrientation | null {
+diff --git a/server/src/services/transcoding.service.spec.ts b/server/src/services/transcoding.service.spec.ts
+index 7e81e449d18cc45a51b0ddd9ae2cc08f278edb7b..ace5f18d7aa3d6a518eddc42fbcaa5c760e58098 100644
+--- a/server/src/services/transcoding.service.spec.ts
++++ b/server/src/services/transcoding.service.spec.ts
+@@ -5,7 +5,9 @@ import {
+   HLS_CLEANUP_INTERVAL_MS,
+   HLS_INACTIVITY_TIMEOUT_MS,
+   HLS_LEASE_DURATION_MS,
++  HLS_ORIGINAL_VARIANT_INDEX,
+ } from 'src/constants.js';
++import { DvProfile, DvSignalCompatibility } from 'src/enum.js';
+ import { TranscodingService } from 'src/services/transcoding.service.js';
+ import { VIDEO_STREAM_SESSION_PK_CONSTRAINT } from 'src/utils/database.js';
+ import { eiffelTower, mjpegAvi, train, waterfall } from 'test/fixtures/media.stub.js';
+@@ -497,6 +499,79 @@ describe(TranscodingService.name, () => {
+       const args = mocks.process.spawn.mock.calls[0][1] as string[];
+       expect(args[args.indexOf('-r') + 1]).toBe('2061000000/68699313');
+     });
++
++    it('copies H.264 and AAC into keyframe-aligned fMP4 segments for the original variant', async () => {
++      mocks.process.spawn.mockReturnValue(mockSpawn(0, '', ''));
++
++      await sut.onSessionRequest({ sessionId, assetId, ownerId });
++      await sut.onSegmentRequest({
++        sessionId,
++        assetId,
++        variantIndex: HLS_ORIGINAL_VARIANT_INDEX,
++        segmentIndex: 0,
++      });
++
++      const args = mocks.process.spawn.mock.calls[0][1];
++      expect(args).toEqual(
++        expect.arrayContaining([
++          '-i',
++          'eiffel-tower.mp4',
++          '-c:v',
++          'copy',
++          '-c:a',
++          'copy',
++          '-hls_time',
++          '0',
++          '-hls_segment_type',
++          'fmp4',
++          '-hls_fmp4_init_filename',
++          'init.mp4',
++          '-hls_segment_filename',
++          `/data/encoded-video/user-1/se/ss/session-1/${HLS_ORIGINAL_VARIANT_INDEX}/seg_%d.m4s`,
++        ]),
++      );
++      expect(args).not.toContain('-ss');
++      expect(args).not.toContain('-r');
++      expect(args).not.toContain('-ac');
++    });
++
++    it('lets a running Original stream reach a later segment instead of restarting it', async () => {
++      const process = mockSpawn(0, '', '');
++      mocks.process.spawn.mockReturnValue(process);
++
++      await sut.onSessionRequest({ sessionId, assetId, ownerId });
++      await sut.onSegmentRequest({ sessionId, assetId, variantIndex: HLS_ORIGINAL_VARIANT_INDEX, segmentIndex: 0 });
++      completeSegment(0);
++      await sut.onSegmentRequest({ sessionId, assetId, variantIndex: HLS_ORIGINAL_VARIANT_INDEX, segmentIndex: 6 });
++
++      expect(mocks.process.spawn).toHaveBeenCalledTimes(1);
++      expect(process.kill).not.toHaveBeenCalled();
++    });
++
++    it.each([
++      { name: 'HEVC', asset: waterfall, tags: ['-tag:v', 'hvc1'] },
++      { name: 'Dolby Vision', asset: train, tags: ['-strict', 'unofficial', '-tag:v', 'hvc1'] },
++      {
++        name: 'Dolby Vision without a compatible base layer',
++        asset: {
++          ...train,
++          videoStream: {
++            ...train.videoStream,
++            dvProfile: DvProfile.Dvhe05,
++            dvBlSignalCompatibilityId: DvSignalCompatibility.None,
++          },
++        },
++        tags: ['-strict', 'unofficial', '-tag:v', 'dvh1'],
++      },
++    ])('tags $name so browsers can decode the original variant', async ({ asset, tags }) => {
++      mocks.videoStream.getForTranscoding.mockResolvedValue(asset);
++      mocks.process.spawn.mockReturnValue(mockSpawn(0, '', ''));
++
++      await sut.onSessionRequest({ sessionId, assetId, ownerId });
++      await sut.onSegmentRequest({ sessionId, assetId, variantIndex: HLS_ORIGINAL_VARIANT_INDEX, segmentIndex: 0 });
++
++      expect(mocks.process.spawn.mock.calls[0][1].join(' ')).toContain(tags.join(' '));
++    });
+   });
+ 
+   describe('FFmpeg seek per segment', () => {
+diff --git a/server/src/services/transcoding.service.ts b/server/src/services/transcoding.service.ts
+index a97d9272c66450d849f70905ad115dcd711196ff..45786027720b89795b80c8f1809acba223c38572 100644
+--- a/server/src/services/transcoding.service.ts
++++ b/server/src/services/transcoding.service.ts
+@@ -8,17 +8,27 @@ import {
+   HLS_CRF,
+   HLS_INACTIVITY_TIMEOUT_MS,
+   HLS_LEASE_DURATION_MS,
++  HLS_ORIGINAL_VARIANT_INDEX,
+   HLS_SEGMENT_DURATION,
+   HLS_SEGMENT_FILENAME_REGEX,
+   HLS_VARIANTS,
+ } from 'src/constants.js';
+ import { StorageCore } from 'src/cores/storage.core.js';
+ import { OnEvent, OnJob } from 'src/decorators.js';
+-import { DatabaseLock, ImmichWorker, JobName, QueueName, TranscodeTarget } from 'src/enum.js';
++import {
++  AudioCodec,
++  DatabaseLock,
++  ImmichWorker,
++  JobName,
++  QueueName,
++  TranscodeHardwareAcceleration,
++  TranscodeTarget,
++} from 'src/enum.js';
+ import type { ArgOf } from 'src/repositories/event.repository.js';
+ import { BaseService } from 'src/services/base.service.js';
+ import type { VideoInterfaces } from 'src/types.js';
+ import { isVideoStreamSessionPkConstraint } from 'src/utils/database.js';
++import { getHlsOriginalStream } from 'src/utils/hls.js';
+ import { BaseConfig } from 'src/utils/media.js';
+ 
+ type Session = {
+@@ -137,15 +147,18 @@ export class TranscodingService extends BaseService {
+       return;
+     }
+ 
++    const isOriginal = variantIndex === HLS_ORIGINAL_VARIANT_INDEX;
++    const startSegment = isOriginal ? 0 : segmentIndex;
+     session.variantIndex ??= variantIndex;
+-    session.startSegment ??= segmentIndex;
++    session.startSegment ??= startSegment;
+     const curSegment = session.lastCompletedSegment === null ? session.startSegment : session.lastCompletedSegment + 1;
+     const isNeedsRestart =
+-      session.variantIndex !== variantIndex || segmentIndex < session.startSegment || segmentIndex > curSegment + 1;
++      session.variantIndex !== variantIndex ||
++      (!isOriginal && (segmentIndex < session.startSegment || segmentIndex > curSegment + 1));
+     if (isNeedsRestart) {
+       this.stopTranscode(session);
+       session.variantIndex = variantIndex;
+-      session.startSegment = segmentIndex;
++      session.startSegment = startSegment;
+     } else if (session.process) {
+       this.resumeTranscode(session);
+       return;
+@@ -156,7 +169,7 @@ export class TranscodingService extends BaseService {
+ 
+     session.starting = true;
+     try {
+-      const process = await this.startTranscode(session, variantIndex, segmentIndex);
++      const process = await this.startTranscode(session, variantIndex, startSegment);
+       if (process) {
+         session.process = process;
+       }
+@@ -191,8 +204,16 @@ export class TranscodingService extends BaseService {
+       return;
+     }
+ 
++    const isOriginal = variantIndex === HLS_ORIGINAL_VARIANT_INDEX;
++    const original = isOriginal ? getHlsOriginalStream(asset.videoStream, asset.audioStream, asset.packets) : null;
++    if (isOriginal && !original) {
++      this.logger.error(`Original stream is not available for asset ${session.assetId}`);
++      await this.failSession(session, 'Original stream is not available for this asset');
++      return;
++    }
++
+     const variant = HLS_VARIANTS[variantIndex];
+-    if (!variant) {
++    if (!isOriginal && !variant) {
+       this.logger.error(`Variant ${variantIndex} out of range for asset ${session.assetId}`);
+       await this.failSession(session, `Invalid variant index ${variantIndex}`);
+       return;
+@@ -216,18 +237,29 @@ export class TranscodingService extends BaseService {
+     const gop = Math.ceil(HLS_SEGMENT_DURATION * fps);
+     const seekTick = Math.ceil((((startSegment * gop - 0.5) / fps) * timeBase) / timeBaseNum);
+     const seekSeconds = startSegment > 0 ? (seekTick * timeBaseNum) / timeBase : 0;
++    const target = variant
++      ? TranscodeTarget.All
++      : asset.audioStream && asset.audioStream.codecName !== AudioCodec.Aac
++        ? TranscodeTarget.Audio
++        : TranscodeTarget.None;
+ 
+     let config;
+     try {
+       config = BaseConfig.create(
+-        {
+-          ...ffmpeg,
+-          targetVideoCodec: variant.codec,
+-          targetResolution: String(variant.resolution),
+-          maxBitrate: `${Math.round(variant.bitrate / 1000)}k`,
+-          gopSize: gop,
+-          crf: HLS_CRF[variant.codec],
+-        },
++        variant
++          ? {
++              ...ffmpeg,
++              targetVideoCodec: variant.codec,
++              targetResolution: String(variant.resolution),
++              maxBitrate: `${Math.round(variant.bitrate / 1000)}k`,
++              gopSize: gop,
++              crf: HLS_CRF[variant.codec],
++            }
++          : {
++              ...ffmpeg,
++              accel: TranscodeHardwareAcceleration.Disabled,
++              targetAudioCodec: AudioCodec.Aac,
++            },
+         this.videoInterfaces,
+         { strictGop: true, lowLatency: true },
+       );
+@@ -245,10 +277,10 @@ export class TranscodingService extends BaseService {
+         packetCount: asset.packets.packetCount,
+         playlistFilename: join(variantDir, 'playlist.m3u8'),
+         seekSeconds,
+-        segmentDuration: HLS_SEGMENT_DURATION,
++        segmentDuration: variant ? HLS_SEGMENT_DURATION : 0,
+         segmentFilename: join(variantDir, 'seg_%d.m4s'),
+         startSegment,
+-        target: TranscodeTarget.All,
++        target,
+         timeBase,
+         timeBaseNum,
+         totalDuration: asset.packets.totalDuration,
+diff --git a/server/src/types.ts b/server/src/types.ts
+index ed0269a8b9d8087c3ad4429ebcdb9036eb09bc42..943c030d6b8f664f439c76fa21fbe5c1347c9e7d 100644
+--- a/server/src/types.ts
++++ b/server/src/types.ts
+@@ -4,6 +4,7 @@ import { ShallowDehydrateObject } from 'kysely';
+ import { Mocked } from 'vitest';
+ import { VECTOR_EXTENSIONS } from 'src/constants.js';
+ import { AssetFile } from 'src/database.js';
++import { AssetChapterResponseDto } from 'src/dtos/asset-chapters.dto.js';
+ import { UploadFieldName } from 'src/dtos/asset-media.dto.js';
+ import { AuthDto } from 'src/dtos/auth.dto.js';
+ import { SystemConfig } from 'src/dtos/config.dto.js';
+@@ -116,6 +117,7 @@ export interface VideoInfo {
+   format: VideoFormat;
+   videoStreams: VideoStreamInfo[];
+   audioStreams: AudioStreamInfo[];
++  chapters: AssetChapterResponseDto[];
+ }
+ 
+ export interface TranscodeCommand {
+@@ -323,6 +325,8 @@ export type JobItem =
+   // Thumbnails
+   | { name: JobName.AssetGenerateThumbnailsQueueAll; data: IBaseJob }
+   | { name: JobName.AssetGenerateThumbnails; data: IEntityJob }
++  | { name: JobName.AssetGenerateVideoPreviewSheet; data: IEntityJob }
++  | { name: JobName.AssetGenerateVideoPreviewSheetsQueueAll; data?: IBaseJob }
+ 
+   // User
+   | { name: JobName.UserDeleteCheck; data?: IBaseJob }
+diff --git a/server/src/utils/chapters.spec.ts b/server/src/utils/chapters.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..43984490fbc8b1ca5c87ee9c996b402d829bbd5e
+--- /dev/null
++++ b/server/src/utils/chapters.spec.ts
+@@ -0,0 +1,53 @@
++import { extractChapters } from 'src/utils/chapters.js';
++
++describe('extractChapters', () => {
++  it.each([undefined, null, {}, 'chapters'])('ignores invalid chapter collections: %s', (input) => {
++    expect(extractChapters(input, 10)).toEqual([]);
++  });
++
++  it('sorts chapters, limits them to the video duration and preserves titles', () => {
++    expect(
++      extractChapters(
++        [
++          { start_time: '5.125', end_time: '12', 'TAG:title': String.raw`雪 = \nHello\\World` },
++          { start_time: 0, end_time: 5.125, 'TAG:title': '  Intro  ' },
++        ],
++        10,
++      ),
++    ).toEqual([
++      { startTime: 0, endTime: 5.125, title: 'Intro' },
++      { startTime: 5.125, endTime: 10, title: '雪 = \nHello\\World' },
++    ]);
++  });
++
++  it('preserves valid chapters without titles or a known duration', () => {
++    expect(extractChapters([{ start_time: '1', end_time: '2' }], 0)).toEqual([
++      { startTime: 1, endTime: 2, title: null },
++    ]);
++    expect(extractChapters([{ start_time: 1, end_time: 2, 'TAG:title': 42 }], NaN)).toEqual([
++      { startTime: 1, endTime: 2, title: null },
++    ]);
++  });
++
++  it('ignores malformed chapters and duplicate starts without losing valid entries', () => {
++    expect(
++      extractChapters(
++        [
++          null,
++          {},
++          { start_time: '', end_time: 1 },
++          { start_time: null, end_time: 1 },
++          { start_time: 'N/A', end_time: 1 },
++          { start_time: -1, end_time: 1 },
++          { start_time: 1, end_time: Infinity },
++          { start_time: 2, end_time: 1 },
++          { start_time: 1, end_time: 1 },
++          { start_time: 10, end_time: 11 },
++          { start_time: 0, end_time: 1, 'TAG:title': ' '.repeat(3) },
++          { start_time: 0, end_time: 2, 'TAG:title': 'Duplicate' },
++        ],
++        10,
++      ),
++    ).toEqual([{ startTime: 0, endTime: 1, title: null }]);
++  });
++});
+diff --git a/server/src/utils/chapters.ts b/server/src/utils/chapters.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..87124851801e13338881d8430bd38b15329d73d5
+--- /dev/null
++++ b/server/src/utils/chapters.ts
+@@ -0,0 +1,49 @@
++import z from 'zod';
++import { AssetChapterResponseDto, AssetChapterSchema } from 'src/dtos/asset-chapters.dto.js';
++
++const timestamp = z
++  .union([z.number(), z.string().trim().min(1)])
++  .transform(Number)
++  .pipe(z.number().nonnegative());
++const ProbeChapterSchema = z.object({
++  start_time: timestamp,
++  end_time: timestamp,
++  'TAG:title': z.unknown().optional(),
++});
++
++export const extractChapters = (input: unknown, duration: number): AssetChapterResponseDto[] => {
++  if (!Array.isArray(input)) {
++    return [];
++  }
++
++  const chapters: AssetChapterResponseDto[] = [];
++  for (const item of input) {
++    const result = ProbeChapterSchema.safeParse(item);
++    if (!result.success) {
++      continue;
++    }
++
++    const { start_time: startTime, end_time: endTime, 'TAG:title': rawTitle } = result.data;
++    const title =
++      typeof rawTitle === 'string'
++        ? rawTitle
++            .replaceAll(
++              /\\([\\nrtbf])/g,
++              (_, char: string) => ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' })[char] ?? char,
++            )
++            .trim()
++        : '';
++    const chapter = AssetChapterSchema.safeParse({
++      startTime,
++      endTime: Number.isFinite(duration) && duration > 0 ? Math.min(endTime, duration) : endTime,
++      title: title || null,
++    });
++    if (chapter.success) {
++      chapters.push(chapter.data);
++    }
++  }
++
++  return chapters
++    .sort((a, b) => a.startTime - b.startTime)
++    .filter((chapter, index, sorted) => index === 0 || chapter.startTime !== sorted[index - 1].startTime);
++};
+diff --git a/server/src/utils/hls.ts b/server/src/utils/hls.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f1e889c6de3d0e9df05c576ecbb13fe195bdda2
+--- /dev/null
++++ b/server/src/utils/hls.ts
+@@ -0,0 +1,116 @@
++import { AacProfile, AudioCodec, ColorTransfer, DvSignalCompatibility, HevcProfile, VideoCodec } from 'src/enum.js';
++import type { AudioStreamInfo, VideoPacketInfo, VideoStreamInfo } from 'src/types.js';
++
++type VideoRange = 'SDR' | 'PQ' | 'HLG';
++
++export type HlsOriginalStream = {
++  bitrate: number;
++  codecs: string;
++  durations: number[];
++  supplementalCodecs?: string;
++  targetDuration: number;
++  videoRange: VideoRange;
++};
++
++const DV_COMPATIBILITY: Partial<Record<DvSignalCompatibility, { brand?: string; videoRange: VideoRange }>> = {
++  [DvSignalCompatibility.Hdr10]: { brand: 'db1p', videoRange: 'PQ' },
++  [DvSignalCompatibility.Sdr709]: { brand: 'db2g', videoRange: 'SDR' },
++  [DvSignalCompatibility.Hlg]: { brand: 'db4h', videoRange: 'HLG' },
++  [DvSignalCompatibility.Sdr2020]: { videoRange: 'SDR' },
++};
++
++const pad2 = (value: number) => value.toString().padStart(2, '0');
++
++const getDolbyVisionCompatibility = (video: VideoStreamInfo) =>
++  video.dvBlSignalCompatibilityId === null ? undefined : DV_COMPATIBILITY[video.dvBlSignalCompatibilityId];
++
++export const isDolbyVisionCompatible = (video: VideoStreamInfo) =>
++  getDolbyVisionCompatibility(video)?.brand !== undefined;
++
++const getBaseCodecString = (video: VideoStreamInfo) => {
++  if (video.profile === null || video.level === null) {
++    return;
++  }
++  switch (video.codecName) {
++    case VideoCodec.H264: {
++      return `avc1.${video.profile.toString(16).padStart(2, '0')}00${video.level.toString(16).padStart(2, '0')}`;
++    }
++    case VideoCodec.Hevc: {
++      const compatibility = video.profile === HevcProfile.Main ? 6 : 1 << video.profile;
++      return `hvc1.${video.profile}.${compatibility.toString(16)}.L${video.level}.B0`;
++    }
++    case VideoCodec.Av1: {
++      const bitDepth = video.pixelFormat.includes('12') ? 12 : video.pixelFormat.includes('10') ? 10 : 8;
++      return `av01.${video.profile}.${pad2(video.level)}M.${pad2(bitDepth)}`;
++    }
++    default: {
++      return;
++    }
++  }
++};
++
++const getVideoCodecStrings = (video: VideoStreamInfo) => {
++  const codecs = getBaseCodecString(video);
++  if (video.codecName !== VideoCodec.Hevc || video.dvProfile === null || video.dvLevel === null) {
++    return codecs ? { codecs } : undefined;
++  }
++  const dolbyVision = `dvh1.${pad2(video.dvProfile)}.${pad2(video.dvLevel)}`;
++  const brand = getDolbyVisionCompatibility(video)?.brand;
++  return codecs && brand ? { codecs, supplementalCodecs: `${dolbyVision}/${brand}` } : { codecs: dolbyVision };
++};
++
++const getAudioCodecString = (audio: AudioStreamInfo | null) =>
++  audio ? `mp4a.40.${audio.codecName === AudioCodec.Aac ? (audio.profile ?? AacProfile.Lc) : AacProfile.Lc}` : '';
++
++const getVideoRange = (video: VideoStreamInfo): VideoRange => {
++  const dolbyVisionRange = getDolbyVisionCompatibility(video)?.videoRange;
++  if (dolbyVisionRange) {
++    return dolbyVisionRange;
++  }
++  if (video.colorTransfer === ColorTransfer.AribStdB67) {
++    return 'HLG';
++  }
++  return video.colorTransfer === ColorTransfer.Smpte2084 || video.dvProfile !== null ? 'PQ' : 'SDR';
++};
++
++export const getHlsOriginalStream = (
++  video: VideoStreamInfo,
++  audio: AudioStreamInfo | null,
++  packets: VideoPacketInfo,
++): HlsOriginalStream | null => {
++  const videoCodecs = getVideoCodecStrings(video);
++  const bitrate = video.bitrate + (audio?.bitrate ?? 0);
++  const { keyframePts, keyframeAccDuration, keyframeOwnDuration, totalDuration } = packets;
++  const { timeBase, timeBaseNum } = video;
++  if (
++    !videoCodecs ||
++    bitrate <= 0 ||
++    !timeBase ||
++    !timeBaseNum ||
++    keyframePts.length === 0 ||
++    keyframeAccDuration[0] !== keyframeOwnDuration[0]
++  ) {
++    return null;
++  }
++
++  const tickSeconds = timeBaseNum / timeBase;
++  const durations = keyframePts.slice(1).map((pts, index) => (pts - keyframePts[index]) * tickSeconds);
++  durations.push((keyframeOwnDuration[0] + totalDuration - keyframeAccDuration[keyframePts.length - 1]) * tickSeconds);
++  let longest = 0;
++  for (const duration of durations) {
++    if (!Number.isFinite(duration) || duration <= 0) {
++      return null;
++    }
++    longest = Math.max(longest, duration);
++  }
++
++  const audioCodec = getAudioCodecString(audio);
++  return {
++    bitrate,
++    codecs: audioCodec ? `${videoCodecs.codecs},${audioCodec}` : videoCodecs.codecs,
++    durations,
++    supplementalCodecs: videoCodecs.supplementalCodecs,
++    targetDuration: Math.max(1, Math.round(longest)),
++    videoRange: getVideoRange(video),
++  };
++};
+diff --git a/server/src/utils/media.ts b/server/src/utils/media.ts
+index 7ac590670b963f54b23ef40b078991c5fa0d5dc2..e91485bcfd8ece8cc495c9921beeff7f1859d4b4 100644
+--- a/server/src/utils/media.ts
++++ b/server/src/utils/media.ts
+@@ -30,6 +30,7 @@ import type {
+   VideoStreamInfo,
+   VideoTuning,
+ } from 'src/types.js';
++import { isDolbyVisionCompatible } from 'src/utils/hls.js';
+ 
+ export const isVideoRotated = (videoStream: VideoStreamInfo): boolean => Math.abs(videoStream.rotation) === 90;
+ 
+@@ -37,6 +38,16 @@ export const isVideoRotated = (videoStream: VideoStreamInfo): boolean => Math.ab
+ export const isVideoVertical = (videoStream: VideoStreamInfo): boolean =>
+   videoStream.height > videoStream.width !== isVideoRotated(videoStream);
+ 
++const getStreamCopyTags = (video: VideoStreamInfo) => {
++  if (video.codecName !== VideoCodec.Hevc) {
++    return [];
++  }
++  if (video.dvProfile === null) {
++    return ['-tag:v', 'hvc1'];
++  }
++  return ['-strict', 'unofficial', '-tag:v', isDolbyVisionCompatible(video) ? 'hvc1' : 'dvh1'];
++};
++
+ export const getOutputSize = (videoStream: VideoStreamInfo, targetRes: number) => {
+   const factor = Math.max(videoStream.height, videoStream.width) / Math.min(videoStream.height, videoStream.width);
+   let larger = Math.round(targetRes * factor);
+@@ -176,22 +187,24 @@ export class BaseConfig implements VideoCodecSWConfig {
+   }
+ 
+   getHlsCommand(options: HlsCommandOptions, video: VideoStreamInfo, audio?: AudioStreamInfo) {
+-    const args: string[] = this.getBaseInputOptions(video);
++    const transcodesVideo = [TranscodeTarget.All, TranscodeTarget.Video].includes(options.target);
++    const args: string[] = transcodesVideo ? this.getBaseInputOptions(video) : [];
+     if (options.seekSeconds) {
+       args.push('-ss', String(options.seekSeconds));
+     }
++    const outputOptions = transcodesVideo
++      ? [
++          ...this.getBaseOutputOptions(options.target, video, audio),
++          ...this.getPresetOptions(),
++          ...this.getBitrateOptions(),
++          ...this.getEncoderOptions(),
++        ]
++      : [...this.getStreamMappingOptions(options.target, video, audio), ...getStreamCopyTags(video)];
++    args.push('-nostdin', '-nostats', '-i', options.inputPath, ...outputOptions, '-copyts');
++    if (transcodesVideo) {
++      args.push('-r', `${options.packetCount * options.timeBase}/${options.totalDuration * options.timeBaseNum}`);
++    }
+     args.push(
+-      '-nostdin',
+-      '-nostats',
+-      '-i',
+-      options.inputPath,
+-      ...this.getBaseOutputOptions(options.target, video, audio),
+-      ...this.getPresetOptions(),
+-      ...this.getBitrateOptions(),
+-      ...this.getEncoderOptions(),
+-      '-copyts',
+-      '-r',
+-      `${options.packetCount * options.timeBase}/${options.totalDuration * options.timeBaseNum}`,
+       '-avoid_negative_ts',
+       'disabled',
+       '-f',
+@@ -214,7 +227,7 @@ export class BaseConfig implements VideoCodecSWConfig {
+       String(options.startSegment),
+     );
+ 
+-    if ([TranscodeTarget.All, TranscodeTarget.Video].includes(options.target)) {
++    if (transcodesVideo) {
+       const filters = this.getFilterOptions(video);
+       if (filters.length > 0) {
+         args.push('-vf', filters.join(','));
+@@ -230,18 +243,7 @@ export class BaseConfig implements VideoCodecSWConfig {
+   }
+ 
+   getBaseOutputOptions(target: TranscodeTarget, videoStream: VideoStreamInfo, audioStream?: AudioStreamInfo) {
+-    const videoCodec = [TranscodeTarget.All, TranscodeTarget.Video].includes(target) ? this.getVideoCodec() : 'copy';
+-    const audioCodec = [TranscodeTarget.All, TranscodeTarget.Audio].includes(target) ? this.getAudioEncoder() : 'copy';
+-
+-    const options = ['-c:v', videoCodec, '-c:a', audioCodec, '-map', `0:${videoStream.index}`, '-map_metadata', '-1'];
+-    if (audioStream) {
+-      options.push('-map', `0:${audioStream.index}`);
+-      // If there are more than 2 channels sometimes the channel config is broken when re-encoded
+-      // TODO: Store the number of channels in the db and then set it during the transcoding: -channel_layout 5.1
+-      if ([TranscodeTarget.All, TranscodeTarget.Audio].includes(target)) {
+-        options.push('-ac', '2');
+-      }
+-    }
++    const options = this.getStreamMappingOptions(target, videoStream, audioStream);
+     if (this.getBFrames() > -1) {
+       options.push('-bf', String(this.getBFrames()));
+     }
+@@ -255,7 +257,8 @@ export class BaseConfig implements VideoCodecSWConfig {
+       }
+     }
+     const isHvc =
+-      this.config.targetVideoCodec === VideoCodec.Hevc && (videoCodec !== 'copy' || videoStream.codecName === 'hevc');
++      this.config.targetVideoCodec === VideoCodec.Hevc &&
++      ([TranscodeTarget.All, TranscodeTarget.Video].includes(target) || videoStream.codecName === 'hevc');
+     if (isHvc) {
+       options.push('-tag:v', 'hvc1');
+     }
+@@ -263,6 +266,23 @@ export class BaseConfig implements VideoCodecSWConfig {
+     return options;
+   }
+ 
++  getStreamMappingOptions(target: TranscodeTarget, videoStream: VideoStreamInfo, audioStream?: AudioStreamInfo) {
++    const videoCodec = [TranscodeTarget.All, TranscodeTarget.Video].includes(target) ? this.getVideoCodec() : 'copy';
++    const audioCodec = [TranscodeTarget.All, TranscodeTarget.Audio].includes(target) ? this.getAudioEncoder() : 'copy';
++
++    const options = ['-c:v', videoCodec, '-c:a', audioCodec, '-map', `0:${videoStream.index}`, '-map_metadata', '-1'];
++    if (audioStream) {
++      options.push('-map', `0:${audioStream.index}`);
++      // If there are more than 2 channels sometimes the channel config is broken when re-encoded
++      // TODO: Store the number of channels in the db and then set it during the transcoding: -channel_layout 5.1
++      if ([TranscodeTarget.All, TranscodeTarget.Audio].includes(target)) {
++        options.push('-ac', '2');
++      }
++    }
++
++    return options;
++  }
++
+   getEncoderOptions(): string[] {
+     return [];
+   }
+diff --git a/server/src/utils/video-preview-sheet.ts b/server/src/utils/video-preview-sheet.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cce3bc93302bb4e04fa71ccf47eb1d79d07eb8e5
+--- /dev/null
++++ b/server/src/utils/video-preview-sheet.ts
+@@ -0,0 +1,10 @@
++export function getVideoPreviewSheetLayout(duration: number | null) {
++  if (!duration || duration <= 0) {
++    return;
++  }
++  const seconds = duration / 1000;
++  const interval = Math.max(1, Math.ceil(seconds / 120));
++  return { width: 160, height: 90, columns: 8, interval, count: Math.ceil(seconds / interval) };
++}
++
++export type VideoPreviewSheetLayout = NonNullable<ReturnType<typeof getVideoPreviewSheetLayout>>;
+diff --git a/server/test/fixtures/chapters/README.md b/server/test/fixtures/chapters/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d2c65c606b179af437a58500c35fbf2dcaded12
+--- /dev/null
++++ b/server/test/fixtures/chapters/README.md
+@@ -0,0 +1,22 @@
++These synthetic, three-second, 32×32 H.264 fixtures contain no personal media.
++The chapter metadata uses the millisecond FFmetadata format written by
++[LosslessCut](https://github.com/mifi/lossless-cut/blob/master/src/renderer/src/hooks/useFfmpegOperations.ts).
++
++From this directory, generate the files with FFmpeg:
++
++```sh
++ffmpeg -f lavfi -i color=size=32x32:rate=2:duration=3 -c:v libx264 -pix_fmt yuv420p no-chapters.mp4
++ffmpeg -i no-chapters.mp4 -i chapters.ffmetadata -map 0:v -map_metadata 1 -map_chapters 1 -c copy chapters.mp4
++ffmpeg -i no-chapters.mp4 -i chapters.ffmetadata -map 0:v -map_metadata 1 -map_chapters 1 -c copy -movflags disable_chpl quicktime.mov
++ffmpeg -i no-chapters.mp4 -i chapters.ffmetadata -map 0:v -map_metadata 1 -map_chapters 1 -c copy chapters.mkv
++python3 -c "from pathlib import Path; Path('nero.mp4').write_bytes(Path('chapters.mp4').read_bytes().replace(b'chap', b'free'))"
++```
++
++`chapters.mp4` has both QuickTime chapter tracks and a Nero `chpl` atom.
++`quicktime.mov` omits the Nero atom. `nero.mp4` disables the QuickTime chapter
++track reference by replacing its `chap` atom type with `free`, leaving FFprobe
++to read only Nero chapters. `chapters.mkv` has Matroska chapters. Every chaptered
++fixture has a Unicode title and an untitled chapter.
++
++Production extraction only reads the original file with FFprobe. Fixture creation
++and remuxing are test-data preparation, separate from application behavior.
+diff --git a/server/test/fixtures/chapters/chapters.ffmetadata b/server/test/fixtures/chapters/chapters.ffmetadata
+new file mode 100644
+index 0000000000000000000000000000000000000000..879f88dd5477c3657bfca37321a8c70e34eacb78
+--- /dev/null
++++ b/server/test/fixtures/chapters/chapters.ffmetadata
+@@ -0,0 +1,16 @@
++;FFMETADATA1
++[CHAPTER]
++TIMEBASE=1/1000
++START=0
++END=1000
++title=Intro
++[CHAPTER]
++TIMEBASE=1/1000
++START=1000
++END=2000
++title=Snow \= 雪
++[CHAPTER]
++TIMEBASE=1/1000
++START=2000
++END=3000
++title=
+diff --git a/server/test/fixtures/chapters/chapters.mkv b/server/test/fixtures/chapters/chapters.mkv
+new file mode 100644
+index 0000000000000000000000000000000000000000..602e767379fc16a61fbc907c0562026ae202dbfb
+GIT binary patch
+literal 1618
+zcmbtVeQeZZ7=L?%3H}3^fP^Siz{D7K*WQhZGfj3MjXPzV*|GVD(b{X@yDRIpUE8sn
+zns~i+?8Zl66GgUVWE>Gckf3CsF6O3=WJpl{auQG>Br0OS4<h)7%;&uuAb;DmZ=dJ)
+zd!FZgKHjv;_#X;|&}N4UU5DonXHMu(XI?0mPm8vxTWw;f7oZ-;vow}XQixoY%NI2a
+z*<Tmk`<s{L8pgNA-g6g6-$}#{I-_N6$%aF1pj~Yk-v->m@Bt%sFh^}KtM_gAA_=Oe
+zvaCK38wcB5rRUdja1<%+@jn-m&xxWtN<DS_(diGm7li5>vfI{+n-VpCZ@|kk%(KC}
+zRBQjvMJ+GuD^4wUR<D|@=NE3Aj`Zd04j838NIi9L7G3$(Y39&untjs_WgX9N3H&nl
+z-SElWu!B~P4R?2F^5z|_Lc=rslhwXxtjQN_4R<@#s*Bz3gQqY$zw59=f8x-Cj;G~t
+zzU7!hwR{BP6$jm_-h+^|?|n)}_s(2EOOx<EcqXdOsY9p&k%g+5?88|KRi-XqJh^h>
+zpBpz2>F>3odn7&F&wo6doy?zgsH4Nyq(k*PXuy49@Jp24-qRD+V5s3&NS;Uc1MBH8
+zQ3G!0+Fd9+(6c3`>76u3UmALM)@l%}D*8+OfcxR;7f?3elPz;(l69XK-M>aQEw`+_
+z(nK~nwTCbC@{Qr92;Us(y}QL$-5b)xR_RX9l2apmVOxE$F|wX-78-*MJh-$fGS=%w
+zO;)j)oEqW_eXV?Bq^VhmMu2^edH(jDoZ9!_&0dG`N-$oQCG(|KC7$uuR41oK`9eO@
+z(j43nZEB44zQ!=M<PLb5TNhdpKH3rX7TrS+Jw5u9g9@Pu2caxNp1qZGXJ&@Z@s~dR
+z@l5@(H`aVhpILR~DhW$h(UNXrnypz2V!an29~pX8H4PI7PR0@tVcqCbal)qk3=^pG
+zGk#*7vTdW*=j-h3^ll=>s-ouA&7_aS^``8!3O2f7E4pUY(vlb#C61*{oZteqjN_^<
+zwQ+1Mlt7D`sCHSHV={qSCd0A;I*qv$&d^pz9Hhr+!|DQ8SOrt&Sg5#`frU;h87vDV
+zA`2dZDQZc~u{E@mGWE15fGbPeCRSC&0%=`loh;cPNbPBkffPjfC0)aupIyVUbV9Uj
+z!LZsCgIJUUv>Sq+NLbkBs{FK_GQoocQgyveOo1ZY!7NpgAeUPJLu+Pf4@rT~56MH(
+zY;39`7y%wvJ4~@lko2@6+Mr9&BHI)d4MKpSDH5B6DW<Un&58>~7s!gt`9T(C(I8dC
+zg}5SGWD~{2rMfz?l1$lg;B*6PLQ*$?ErSNQw&5;_&H2|dv!akzG{7whYgp>AxoU=F
+zX^NzyCbm-GZA!xJY6)*joMa~GbR61Bsse@c!x5z0Ni7`XtpU*>aZ7J8!__<vfMsKY
+ztELqLW(4N}MhLOQb{IbyCOM*LG0wYa@yyNZC$3Jsb@}Y~W5pLK^mn1(x#u*nXnt^T
+zwHj=?`OW#lPN(8$0?iAKgfh9kt1kdTT`M8fh-e3Wj}V)==VlRUBOn(FyPf%y1X&Oq
+t#L>5dsXgoGJv?)B>@)J&-d%K;)bG1AzT=34j%|Uz$L~4MSHC&){{^UbI9UJy
+
+literal 0
+HcmV?d00001
+
+diff --git a/server/test/fixtures/chapters/chapters.mp4 b/server/test/fixtures/chapters/chapters.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa1d3baa674a77c1a7c0bc4879dc0f5712720254
+GIT binary patch
+literal 2400
+zcmbVOPiS047@ti{h&5Hg1ain>)QBFE&3l_a*2sfhOKA#`3dMpTJm<}u-S^D<mwA(9
+zx2GT;^yIB*E3GF{5j+(=D2>pIc<4<G6|o3nDcED{!K}aU?QXJNs)%29=KKH6H#6Ti
+zd5ke$H?1tp)0nX#Mi`?awxk_ri#B6ytge+}Y`7Nt!myE3iP0&<<0_FpV<pCpoJrDc
+z?(ka|Kf6y3rq7BET^=22w=e#5;?_66?X7-!e)dPc_w*lknw8~6KF4LM6}Oj{K(3Y{
+znt%C~6DQ{udF||R=zJxiIG$#$NYxFmSk}T^#j22XU`)0$Kfk@bUET_Pl|~{dr@Apu
+zam#^;BiN*w3DYEB;Zk@)IyTp;?ksR$c~L6Y9ec%EvA9S?)XJ4(H5XQ_rfo0qSUG`e
+z@_f?+^*qn=7F;pA+IQ@-1t&~A4x7q%DWVMzSBs>f9DA9|K&P>A;c9cERTPCesAJ7z
+zzBC}@M(kKfLHOs=L^&0E*0y<F<i^eN^)MrgPJoTfP3!es8E3A-O`zdHfub~B7XcXe
+zP?krbL@qsn#S>kuA;VZ0$|FpS(vg4><X*I?Maz|GoCyP7;)skEVS*4a)Pij4TEr^H
+zVR>%W0v-BJ1+?%*M!WD_FBCZ~5^7cKYg>hlz<AK5nM&M7nnBwUW^i3sEyQ*zOIDY3
+z<1m3dmnu<m(>RM3WvK<7s8)FZZ!O(}-I88QN9sC{Jsd0T3XD@(C|i7k_TpIOWsn)g
+zEwE@h%P&BX8<jbWJj`%Ms0UmjVu=l0KV2r<LAg$<civ``?ftvo-P!&4_KlyfTz#X&
+z{)FP;+J%{@c6$GZU%-sjF1^%z>+;M^qDz;Asm(uE$V->xo1jVlSnYy3^+_%GU~TM~
+z_WqS`85_A9r|A|{QM?tPbNXTUcg7z1ikb<(L%5HDcz~}ST0V#xMnmu7B-f#Q-K-aD
+zLUsV%Xjpd;2G)7tx*Se47@JYP$$_U;l$%0QWJ+<Xy__d-RdwjbWgs%(A^c`yKNO&O
+z><^v?{Masg^%@XkbAcb}g2F^S-lGYhrJi3Ei61GlDP704(?SzlaS^nCD>HsaH|=+l
+zA%D`3Z|aD5=+b++@gmSybCdTjiEO^07ZI4CKW0b58E2~?X%Lhq*I>U~Dcg40#v2iZ
+z9=%5$Wid~++rUe(I$rYGk@ihC)d2o{?^N_q6|XHF-Ee96+Pi9}#72YLzkdJJ?qB!r
+zk?-S~$mt9z4H^^ZgYLPHfu+Hwa#P$1(PT5qkRf0K+oHQ7==oRWp)Kr4UhV2X>f#<x
+zEa`a{R|!uerX&K;i`k9CW}!RRQ57@fLtleBiZR|do&b&9B>iV0pg19HpB<=Q)Xf2O
+z>Hk^32VwrLeqltJu+rs!uGMbucH&w6wQ5we*AIpE%%*2T6REy(J=rbSwMM60ry39x
+z#?>80e_fa@VimdcM8E@lwWInEWzMd5%iJ9(^V5AfQ}lrqiUkg3N9#s-uqh;cWys!#
+zA&tQ@#PdVP^}v#$r-=gbfs!FPmB$puqZor_VnO!drf&rBYq2UYNcLp^Rp9!x$TI5e
+z1DFjv@72twCZ)QY#`g^cDRzVYt)qVzsC^-OQ3hF5D8Nug1sr?~VYlaZ?*9&AC3}vs
+FzX9Lj)z<(3
+
+literal 0
+HcmV?d00001
+
+diff --git a/server/test/fixtures/chapters/nero.mp4 b/server/test/fixtures/chapters/nero.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c44613b034c32aaaeaa731006d568d242ad543e
+GIT binary patch
+literal 2400
+zcmbVOO^6&t6t3AdVT~IV+=V^tq0|*U?96u0{uoypW(*;_5Qz{B2tr%kT{GQo|7~^6
+z?o3XLc+iu#powHXiHhJU=t0Q}xrm3{#1IjKAclZBCLY}Jd)+g$lOc-ulIr)~_g=kv
+zRrOx&FvfU8chVqBBF4rTag3_ia?L1RG8tnN4J9RG<MqfBnjKn?wMqa_%GmW7D=~KD
+zOq^_Ui{HBV*?l;aAul$zd-zbdd-10ex4!x9`r4Q0=YQnapZ?=cySlQ(%iK+r<mSpU
+z#I*{bg_mDBak9L`>t~O{=1CWZ<4M{HWkd6-VJw!bMwPsMt<%+oh3)O_%2wdXBouKa
+zQOyO4Tk&-i!Y4^}ki^+4cZDNd%j8NntVQlgCrsQ8%Um^94K894b~0%h?Zs82ZJLWb
+zl9n&qJZm|Sp66-S!Bl*0<ymIMz$AQl6ttyhQ$!OpY$f8Rw9FOm`YMTpjj1NrN`_&O
+zK|0nx=D8YzyBS#qQV`y`B$igyoHtG05Sg~qY$Hg?qX@8>+DW64No|#@T>A<$C{UOr
+z8^VWTA7EJ+xX7gs7(7<_8g38?O?d>dmMRo*0`7z@B|5g7M5)lwT^x~CB8U+Jj!KYE
+zLy1UcI4s9bJCFm<szMf?NNE?2?F1sDMFJ)BeQnF2>1zkJB$ct<Oj1}2FvZjj*+Fcp
+zx@`1BI|^dpnJZ)IwzRcmP?k#2i7J`-n5|rUuv@Y#*K$>ZM-Gmab_K<%E>;Y_Nqe!3
+z$_m7k;^thmt(6x5WLl=y5)V?`5$XX~h*)A1*H4$pc2KU<@}0NYba(&mcX#$azJ258
+z%U9kgu|HvWxPD<Ste@Wh;TI?q^-C|c-`btKNpk6u(DjAqa=diOeG@X_kJT^8^-t>l
+z2d5^U>F!_tma#*3qa@jaDU7y!bj~o1|IXMWUr{sR{{h{n03Ok62c8d-#?jDwILQqd
+zU)LM?n!pCsi-vVaX=I%TuFElr24i#5(;4`z3^Sc0d8QP%*3WqgSJi-RvUp7J(y+0)
+z$O{B89(kkZfq86?y?Palv9j-lDwpt~9`DP<&r;8?iP#Gz`IN5V+G(MwttbyVyp=hx
+zu+4f!GBls;lPwkULN2|RX(xnyCDU2|lE~)^dJ(~ihGP~8XPm7;q(M}gJ_Y}kYQ;1w
+zCf<lJaOgcMjQMw_+XY{S*YT3aj&yIbnI`z>*Vn^`YItqw=*COqSKpO8C3e`q{p<Hn
+z?frG{9?g9`6<G>SY0#KLAN0<B0xAtQlj;0UNG6}d3>ku^ur0bPqW=7vd*BN{!fQSI
+zM?K!xNhLe)@fz`2#B@mj^<(zpuzA?d6{h?PeC%sTM=>Uc#uJc{n@fLLh$v0~-)Bea
+z7j-kBp8P-ScM#^^>K9Iw2`laXbFKDzw}@v9*Q%E7em~^aGc894I+R1@da_rpr<z5%
+z&NKn!&b1vz|9Ui^$I5f*L*OHNtuXzEGH2I%Wp0m@`RSpYDf-9?`2q*n(S{Zdd~#%{
+z4B7i|q%m5Ccz)=(9#}H;G*KWvQZj^7dCXuuiZNOy2CxrXo)+M*MKb3Q*^|Rpf$LKu
+zO{ud7G#?c2)!e5#p}L#J?;8q|?*{$bK>sdM`vQB>_0upnK%tCs8vGc-ZqM)B|2v44
+I%rawt1O1BC-2eap
+
+literal 0
+HcmV?d00001
+
+diff --git a/server/test/fixtures/chapters/no-chapters.mp4 b/server/test/fixtures/chapters/no-chapters.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3acbb3406dfaf0777fefedd6c2fadf01c6f04c8
+GIT binary patch
+literal 1713
+zcmZuyO=u)V6s}1$jJl#=0y*SR>Ifc^Nq0{&u7QRb!(tXz^x}dbwAJ0!>2~@rRh49B
+zPpf#)lQ+Q?vYtd?!PBA#Wh3lGJa`j>A})d`3+~bNV8-wD%xuQ6kEwcJy`QgsUR4ic
+zj7MfrCc4NNn_;BU9I+SJS-EC2#_ExhlCjx(77Bxyt8)(yhadfX?$57(Kic}@gXJIj
+z(bIq3={xN;zQTh-Np82-0k@hkt-kcixffT~c=zHae4z~B*euFHDkH-k%WADSmP668
+zG3CbU>i+(Ib1w;Hk&3)osO?qaZN?@`5mS^VDRRBR1L2FnwYid!+v1`0(<11(_J*}#
+zagmF3prvc|TN_s2wp%=tZY=v;@A^Q`@lp?vir!P9Yd0+<q2pQ7m!U_DHZnXV@@?tb
+zZ63s`$b^Sfn;Rw5G|@n3`)9+z00cXkYhei@yj0}Ub?jx^=8@3GD|Ig^DPlyhQ+h=d
+zX=&UQhnrX-gNV|i=!qBu@5H9lB*0oG28-vanj=UuVQ3vmZlp>Df?)U4T_pxyP-LYr
+z7za2aqePN}0)a|UOr%66H4e-7$^mc^x(=`iMM=BxJwFkeCP|d6_O&mQ?b!J66{XC*
+z?V^NtWGs=|lLK(O&bl>*UY6vr>p<o**fs8&MXOYTPE<)9BU=UDz1@;u1#X}sp7}Ud
+z+7$+_(`s6LhxX!H%{E|3yp<MxxBWZ}+Q`yf<4K7c;Xa^*;1WA1KNXW*#+6-=@4mwp
+zhR1(@d*|?z+duts{l*(L_75Bnb+0ti?#stN{E9)nd+<X4?W>Jjglh-FbXT9P?6rg7
+zO<=M=*1aOnf7*>dyik8;czpdEyo0y0qS%8g&GzCDdP-*hVC<1ES&h-}ME*B``P8^`
+z5_vx~gEw~#C)tDZb<?ZnoSh0Bvti!Ta%!IY&dZTRjj@IdjfP&5sm4361PsL68LxS!
+zk%ftXhiBpGy(5MlvR7|HF}4zisj3h<de0L~`XasWEs=+*q?p?GC~*WZzn4{{)5~sz
+zBi~Ypdql|)@}JpNDIek5``Y*^@C|MBq#zXYIeo;SNv1hR7S1@^0;EP#TeyJuw$rrj
+zrj74Gn)vkX89A$daX5rtN7QC5WDgH-vBhoZYe(nP2RgVIbWF3g*_-dl%QZF^-~R2p
+zrw;$UdzW$_FNH3lX&Kb!ap%WpT*t7IMQy6{rvb&xF{}_Wk8M$1NGAE6;3O7tWbcgq
+zACL89OhfYXvF?yw0%t$~GT|Kaux0ozja*d^`^;BBkD{HKYEJ-TZ9xG|LOd3l*bR+<
+uel3%g24qi8-v`_wCCZXYc2Aa*(WPsAW(p!)!ha2s5Gg}pA{3@Yb@>l+F@N6x
+
+literal 0
+HcmV?d00001
+
+diff --git a/server/test/fixtures/chapters/quicktime.mov b/server/test/fixtures/chapters/quicktime.mov
+new file mode 100644
+index 0000000000000000000000000000000000000000..25aab1fe08ba27e103b5207c226d7e4aeb108d76
+GIT binary patch
+literal 2312
+zcmb_d&2Jk;6dxy~3T;Y}NTeKc7(tLYB+jn$K?$s|2`!08MWu?KK+Ejz*t>YYGCPUw
+zav(w+;2%Juky1_wDA%e;fCy4Ah&yToLR3gVRf!%c2V#D2Z6~P}I3Qj;`@VnkX6DU=
+zF*aJ&t#nOu&e#C!a5mfsJjvK#CGv!3Lo2aX31e(T#;(U$fwAKk;-tYXetYYa`|MB-
+zMX`Y^$A;SNtsl<Z{_>aI<?HWF-Q>HE{eHJuTA1V0+)b3^=E6M0<swWo=gyybVS0{N
+zE-u06Nf(Z#ByEMVs(HyUW~WO=iK2b2)5V#YMx#;OK%q$};$os|GlX08brd2dNp+CK
+z*&=s^BV5bmN>;5|?nx(1+`45h8jA)Ou?Sn4w2bELqR}+XSsqEtmrb6nJCL5_Y1Tq2
+zzP9o#vuGd*A07ow>Dh#6BEwc9u1U*W;I6NdNZ3d<xmGd^gACH?=4sE>5ZtxMGEjo>
+zE+w(FO6HVl@~X(Roo4kQrHBr|T52cNY9_TcUE<nT$RMCFN$SFfVjtMDFmO>z&tULa
+z<#V_}BsA3##9FFQAP9CRTvwuHyGfJ^4c)~SX(fUf5C~L)Vya3+GQ(y$cG`j*cvcCr
+z@I*?haBL?K8BG!>nXjuMgPN}$_>xq{b}dQa?HE&})@2LWR%zboigpyluxGA}rMs@J
+zIfJTHf_7BN%ty9z?fun~U%8g6syuSAt+XmAR%y0q@HJYCWfT`6ri7bw(X<wxf+5o~
+zwdQz`;*8J_I6`2FH5@-3Cfh{2j>&i4W@GKWKfbxU^WmNEf4uh9YX$Zv91m75PllD3
+z_P+ZG%5Y`-x#n9}CU22k*cQ4n^F(ehY`d>RCi|(%Wx4WE#eaWw`0@7MwXYc)x*8?P
+z23%pZ;p65UrorDBJMkG^Cj1WQJ_Y7Jy?hXPlr)G-d=ooahw~L(&*y|~pSoz6x1ajv
+zIdWc(BpQrON>69t6Ee(nZpkYp+;XqxQ5;njz7f|KDfj?>&qQ7zAoIxU-w))m9rk7$
+zjIn9o3l#~GA1b=zB=>0KB3=4r5qqITP~le`J54mY5#^wVmon7@@&L51Lf!)*e&Ttd
+z#Xb(3^g1{bUZ-#hA*_*Z9^}FsnRY_hu4X#x9Vo?Yi4E5TC(7qPd-mM<e9g3Oj=yDi
+zXb=^~RuR8YDw<}|#CsA34!vC+XZ{^;(?-lAYN_C{<Lz5)yaxX1?n?MT880(!^I&1{
+z#=CN}z>fKMe*X5+oxkqgquhs6k<orr88pT-ou3uNTtCK84QLcgpfe=u#g^TJSj3UN
+z-1UFZ<vpEL^7Ae)6Q2O4O9H5e*~MW~@LlS-@-OTIUqCvEF>+`;0vWZr^dE<aa9&01
+zvweMyech+7{2%*zALifs8bMSED_sBQ9`4@h4xZ6#J?ddCo4tFIdrw_hcXXgbx!-;T
+zdKIg1uGTtjJYIt#4=!)wrP|Cze5P`&yq2B`yiYH8T>o?Xv(LNj|6*VJKYeI@R7qbo
+zc`*mJlT|Go#N?L#_QZ2V+jwLv(NjiAyswqWPHi)e@eoFT`%J>d*F7yL=HslP*vQK_
+Na0RQlg0pl3{|0dK&RGBe
+
+literal 0
+HcmV?d00001
+
+diff --git a/server/test/fixtures/media.stub.ts b/server/test/fixtures/media.stub.ts
+index 7ed18a280b3efa254d43e85cbd8cc7a9773ee68a..2ab5cbac8811e5f11074b0ab004864d472b21662 100644
+--- a/server/test/fixtures/media.stub.ts
++++ b/server/test/fixtures/media.stub.ts
+@@ -45,6 +45,7 @@ const probeStubDefaultVideoStream: VideoStreamInfo[] = [
+ const probeStubDefaultAudioStream: AudioStreamInfo[] = [{ index: 3, codecName: 'mp3', bitrate: 100, profile: null }];
+ 
+ const probeStubDefault: VideoInfo = {
++  chapters: [],
+   format: probeStubDefaultFormat,
+   videoStreams: probeStubDefaultVideoStream,
+   audioStreams: probeStubDefaultAudioStream,
+diff --git a/server/test/medium/specs/services/asset.service.spec.ts b/server/test/medium/specs/services/asset.service.spec.ts
+index 4558109f49f10e1d9245b1b78c1b6036dec77eb1..b7e96abeb0855c837fafcf38d52c0ddd6023f05e 100644
+--- a/server/test/medium/specs/services/asset.service.spec.ts
++++ b/server/test/medium/specs/services/asset.service.spec.ts
+@@ -47,6 +47,39 @@ beforeAll(async () => {
+ });
+ 
+ describe(AssetService.name, () => {
++  describe('getChapters', () => {
++    it.each([SharedLinkType.Individual, SharedLinkType.Album])(
++      'limits %s shared-link chapter access to its assets',
++      async (type) => {
++        const { sut, ctx } = setup();
++        const { user } = await ctx.newUser();
++        const { user: otherUser } = await ctx.newUser();
++        const { asset } = await ctx.newAsset({ ownerId: user.id });
++        const { asset: unshared } = await ctx.newAsset({ ownerId: user.id });
++        const chapters = [{ startTime: 0, endTime: 5, title: 'Intro' }];
++        await ctx.newMetadata({ assetId: asset.id, key: AssetMetadataKey.VideoChapters, value: { chapters } });
++        await ctx.newMetadata({ assetId: unshared.id, key: AssetMetadataKey.VideoChapters, value: { chapters } });
++        const { album } = await ctx.newAlbum({ ownerId: user.id }, [asset.id]);
++        const sharedLink = await ctx.get(SharedLinkRepository).create({
++          userId: user.id,
++          key: Buffer.from(factory.uuid()),
++          type,
++          allowUpload: false,
++          allowDownload: false,
++          showExif: false,
++          ...(type === SharedLinkType.Album ? { albumId: album.id } : { assetIds: [asset.id] }),
++        });
++        const auth = factory.auth({ user: { id: user.id }, sharedLink });
++        await expect(sut.getChapters(auth, asset.id)).resolves.toEqual(chapters);
++        await expect(sut.getChapters(auth, unshared.id)).rejects.toThrow('Not found or no asset.read access');
++        await expect(sut.getChapters(factory.auth({ user: otherUser }), asset.id)).rejects.toThrow(
++          'Not found or no asset.read access',
++        );
++        await expect(sut.getChapters(factory.auth({ user }), asset.id)).resolves.toEqual(chapters);
++      },
++    );
++  });
++
+   describe('get', () => {
+     it('should not return an asset of another user', async () => {
+       const { sut, ctx } = setup();
+diff --git a/server/test/medium/specs/services/metadata.service.spec.ts b/server/test/medium/specs/services/metadata.service.spec.ts
+index 68452cd543700af5f9209c38ac152f4f7a32e4a6..d863fbbff393413c86e52aa59b1cb0c21eca00fe 100644
+--- a/server/test/medium/specs/services/metadata.service.spec.ts
++++ b/server/test/medium/specs/services/metadata.service.spec.ts
+@@ -1,13 +1,16 @@
+ import { Kysely } from 'kysely';
+ import { Stats } from 'node:fs';
+-import { mkdtempDisposable, writeFile } from 'node:fs/promises';
++import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { AssetMetadataKey, AssetType } from 'src/enum.js';
+ import { AssetJobRepository } from 'src/repositories/asset-job.repository.js';
+ import { AssetRepository } from 'src/repositories/asset.repository.js';
+ import { ConfigRepository } from 'src/repositories/config.repository.js';
+ import { EventRepository } from 'src/repositories/event.repository.js';
+ import { LoggingRepository } from 'src/repositories/logging.repository.js';
++import { MediaRepository } from 'src/repositories/media.repository.js';
+ import { MetadataRepository } from 'src/repositories/metadata.repository.js';
+ import { StorageRepository } from 'src/repositories/storage.repository.js';
+ import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+@@ -31,7 +34,7 @@ type TimeZoneTest = {
+ let defaultDatabase: Kysely<DB>;
+ 
+ // eslint-disable-next-line unicorn/no-unnecessary-parameters
+-const setup = (db?: Kysely<DB>, { realStorage = false } = {}) => {
++const setup = (db?: Kysely<DB>, { realStorage = false, realMedia = false } = {}) => {
+   const { sut, ctx } = newMediumService(MetadataService, {
+     database: db || defaultDatabase,
+     real: [
+@@ -41,6 +44,7 @@ const setup = (db?: Kysely<DB>, { realStorage = false } = {}) => {
+       MetadataRepository,
+       SystemMetadataRepository,
+       TagRepository,
++      ...(realMedia ? [MediaRepository] : []),
+       ...(realStorage ? [StorageRepository] : []),
+     ],
+     mock: [EventRepository, LoggingRepository, ...(realStorage ? [] : [StorageRepository])],
+@@ -81,6 +85,38 @@ describe(MetadataService.name, () => {
+     expect(sut).toBeDefined();
+   });
+ 
++  it('extracts and replaces persisted video chapters without changing the original file', async () => {
++    const { sut, ctx } = setup(undefined, { realStorage: true, realMedia: true });
++    const originalPath = fileURLToPath(new URL('../../../fixtures/chapters/chapters.mp4', import.meta.url));
++    const contents = await readFile(originalPath);
++    const { user } = await ctx.newUser();
++    const { asset } = await ctx.newAsset({ ownerId: user.id, type: AssetType.Video, originalPath });
++    ctx.getMock(EventRepository).emit.mockResolvedValue();
++
++    await sut.handleMetadataExtraction({ id: asset.id });
++
++    const repository = ctx.get(AssetRepository);
++    await expect(repository.getMetadataByKey(asset.id, AssetMetadataKey.VideoChapters)).resolves.toMatchObject({
++      value: {
++        chapters: [
++          { startTime: 0, endTime: 1, title: 'Intro' },
++          { startTime: 1, endTime: 2, title: 'Snow = 雪' },
++          { startTime: 2, endTime: 3, title: null },
++        ],
++      },
++    });
++    await expect(readFile(originalPath)).resolves.toEqual(contents);
++
++    await repository.update({
++      id: asset.id,
++      originalPath: fileURLToPath(new URL('../../../fixtures/chapters/no-chapters.mp4', import.meta.url)),
++    });
++    await sut.handleMetadataExtraction({ id: asset.id });
++    await expect(repository.getMetadataByKey(asset.id, AssetMetadataKey.VideoChapters)).resolves.toMatchObject({
++      value: { chapters: [] },
++    });
++  });
++
+   describe('sidecar metadata extraction', () => {
+     it('should persist metadata read from a discovered XMP sidecar', async () => {
+       await using tempDir = await mkdtempDisposable(join(tmpdir(), 'immich-sidecar-'));
+diff --git a/server/test/repositories/media.repository.mock.ts b/server/test/repositories/media.repository.mock.ts
+index 3675a8bd8ce604975856cd177e252fd645bd936a..415021ddfba3a94ff04e9d7a90ce4fad7d3058b2 100644
+--- a/server/test/repositories/media.repository.mock.ts
++++ b/server/test/repositories/media.repository.mock.ts
+@@ -5,6 +5,8 @@ import type { RepositoryInterface } from 'src/types.js';
+ export const newMediaRepositoryMock = (): Mocked<RepositoryInterface<MediaRepository>> => {
+   return {
+     generateThumbnail: vitest.fn().mockImplementation(() => Promise.resolve()),
++    getVideoPreview: vitest.fn().mockResolvedValue(undefined),
++    generateVideoPreviewSheet: vitest.fn(),
+     writeExif: vitest.fn().mockImplementation(() => Promise.resolve()),
+     copyTagGroup: vitest.fn().mockImplementation(() => Promise.resolve()),
+     generateThumbhash: vitest.fn().mockResolvedValue(Buffer.from('')),
+diff --git a/web/src/lib/components/asset-viewer/VideoChapterMenu.spec.ts b/web/src/lib/components/asset-viewer/VideoChapterMenu.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5af15941dff7567cffcf7e1abe8149e72060bc9b
+--- /dev/null
++++ b/web/src/lib/components/asset-viewer/VideoChapterMenu.spec.ts
+@@ -0,0 +1,46 @@
++import VideoChapterMenu from '#lib/components/asset-viewer/VideoChapterMenu.svelte';
++import 'hls-video-element';
++import { render } from 'vitest-browser-svelte';
++import { page } from 'vitest/browser';
++
++const chapters = [
++  { startTime: 0, endTime: 1.25, title: 'Intro' },
++  { startTime: 1.25, endTime: 3, title: 'Snow = 雪' },
++  { startTime: 3, endTime: 4, title: null },
++];
++
++describe('VideoChapterMenu', () => {
++  it.each(['video', 'hls-video'])('seeks %s playback to a chapter without replacing the source', async (tag) => {
++    const player = document.createElement(tag) as HTMLVideoElement;
++    await render(VideoChapterMenu, { chapters, player, ready: true, currentTime: 0 });
++    await page.getByTitle('video_chapters', { exact: true }).click();
++    await page.getByRole('button', { name: '0:01 Snow = 雪' }).click();
++    expect(player.currentTime).toBe(1.25);
++    expect(player.getAttribute('src')).toBeNull();
++    await expect.element(page.getByTitle('video_chapters', { exact: true })).toHaveFocus();
++  });
++
++  it('hides chapter controls when no chapters exist', async () => {
++    await render(VideoChapterMenu, { chapters: [], player: undefined, ready: false, currentTime: 0 });
++    await expect.element(page.getByTitle('video_chapters', { exact: true })).not.toBeInTheDocument();
++  });
++
++  it('disables seeking until media metadata is loaded', async () => {
++    await render(VideoChapterMenu, { chapters, player: undefined, ready: false, currentTime: 0 });
++    await page.getByTitle('video_chapters', { exact: true }).click();
++    await expect.element(page.getByRole('button', { name: '0:00 Intro' })).toBeDisabled();
++  });
++
++  it('marks the current chapter, provides missing titles and renders embedded markup as text', async () => {
++    const { baseElement } = await render(VideoChapterMenu, {
++      chapters: [...chapters, { startTime: 4, endTime: 5, title: '<img src=x onerror=alert(1)>' }],
++      player: undefined,
++      ready: true,
++      currentTime: 1.5,
++    });
++    await page.getByTitle('video_chapters', { exact: true }).click();
++    await expect.element(page.getByRole('button', { name: '0:01 Snow = 雪' })).toHaveAttribute('aria-current', 'true');
++    await expect.element(page.getByRole('button', { name: /0:03 video_chapter/ })).toBeVisible();
++    expect(baseElement.querySelector('img')).toBeNull();
++  });
++});
+diff --git a/web/src/lib/components/asset-viewer/VideoChapterMenu.svelte b/web/src/lib/components/asset-viewer/VideoChapterMenu.svelte
+new file mode 100644
+index 0000000000000000000000000000000000000000..27be749cc4703e01051fad52d0c785140cbf055f
+--- /dev/null
++++ b/web/src/lib/components/asset-viewer/VideoChapterMenu.svelte
+@@ -0,0 +1,66 @@
++<script lang="ts">
++  import type { AssetChapterResponseDto } from '@immich/sdk';
++  import { Icon } from '@immich/ui';
++  import { mdiFormatListNumbered } from '@mdi/js';
++  import { Duration } from 'luxon';
++  import { t } from 'svelte-i18n';
++
++  interface Props {
++    chapters: AssetChapterResponseDto[];
++    player: Pick<HTMLMediaElement, 'currentTime'> | undefined;
++    ready: boolean;
++    currentTime: number;
++  }
++
++  let { chapters, player, ready, currentTime }: Props = $props();
++  let menu: HTMLDetailsElement | undefined = $state();
++  const activeIndex = $derived(
++    chapters.findLastIndex((chapter) => currentTime >= chapter.startTime && currentTime < chapter.endTime),
++  );
++
++  const seek = (startTime: number) => {
++    if (player && ready) {
++      player.currentTime = startTime;
++      if (menu) {
++        menu.open = false;
++        menu.querySelector('summary')?.focus();
++      }
++    }
++  };
++
++  const timestamp = (seconds: number) =>
++    Duration.fromObject({ seconds: Math.floor(seconds) }).toFormat(seconds >= 3600 ? 'h:mm:ss' : 'm:ss');
++</script>
++
++{#if chapters.length > 0}
++  <details bind:this={menu} class="relative shrink-0">
++    <summary
++      class="cursor-pointer list-none rounded-full p-2"
++      aria-label={$t('video_chapters')}
++      title={$t('video_chapters')}
++    >
++      <Icon icon={mdiFormatListNumbered} />
++    </summary>
++    <ol
++      aria-label={$t('video_chapters')}
++      class="absolute right-0 bottom-12 z-10 max-h-64 w-72 max-w-[80vw] overflow-y-auto rounded-xl bg-light-100 p-2 leading-normal text-dark shadow-sm"
++    >
++      {#each chapters as chapter, index (chapter.startTime)}
++        <li>
++          <button
++            type="button"
++            class="flex min-h-10 w-full gap-3 rounded-lg p-2 text-left hover:bg-light-200 focus-visible:bg-light-200 aria-current:bg-light-200"
++            disabled={!ready}
++            aria-current={index === activeIndex ? 'true' : undefined}
++            onclick={() => seek(chapter.startTime)}
++          >
++            <span class="shrink-0 tabular-nums">{timestamp(chapter.startTime)}</span>
++            <span class="min-w-0 wrap-anywhere"
++              >{chapter.title || $t('video_chapter', { values: { number: index + 1 } })}</span
++            >
++          </button>
++        </li>
++      {/each}
++    </ol>
++  </details>
++{/if}
+diff --git a/web/src/lib/components/asset-viewer/VideoNativeViewer.svelte b/web/src/lib/components/asset-viewer/VideoNativeViewer.svelte
+index e7faa5faa1b274c6591b052e3c6796191d673e5b..1bcf79ae2e1701e81002f9f2dd3251849ee5b51f 100644
+--- a/web/src/lib/components/asset-viewer/VideoNativeViewer.svelte
++++ b/web/src/lib/components/asset-viewer/VideoNativeViewer.svelte
+@@ -1,11 +1,14 @@
+ <script lang="ts">
++  import VideoChapterMenu from '#lib/components/asset-viewer/VideoChapterMenu.svelte';
+   import VideoRemoteViewer from '#lib/components/asset-viewer/VideoRemoteViewer.svelte';
++  import VideoTimeline from '#lib/components/asset-viewer/VideoTimeline.svelte';
+   import FaceEditor from '#lib/components/asset-viewer/face-editor/FaceEditor.svelte';
+   import { assetViewerFadeDuration } from '#lib/constants.ts';
+   import { assetViewerManager } from '#lib/managers/asset-viewer-manager.svelte.ts';
+   import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+   import { castManager } from '#lib/managers/cast-manager.svelte.ts';
+   import { mediaCapabilitiesManager } from '#lib/managers/media-capabilities-manager.svelte.ts';
++  import { getAssetChaptersQuery } from '#lib/queries/asset.query.ts';
+   import { createPreloadedQuery } from '#lib/queries/client.ts';
+   import { getPublicConfigQuery } from '#lib/queries/config-public.query.ts';
+   import { autoPlayVideo, lang, loopVideo as loopVideoPreference } from '#lib/stores/preferences.store.ts';
+@@ -25,19 +28,28 @@
+     mdiVolumeMedium,
+     mdiVolumeMute,
+   } from '@mdi/js';
++  import { createQuery } from '@tanstack/svelte-query';
+   import 'hls-video-element';
+   import type HlsVideoElement from 'hls-video-element';
+-  import Hls, { AbrController, Events, type FragLoadedData, type FragLoadingData, type HlsConfig } from 'hls.js';
++  import Hls, {
++    AbrController,
++    Events,
++    type FragLoadedData,
++    type FragLoadingData,
++    type HlsConfig,
++    type Level,
++  } from 'hls.js';
+   import 'media-chrome/media-control-bar';
+   import 'media-chrome/media-controller';
+   import 'media-chrome/media-fullscreen-button';
+   import 'media-chrome/media-mute-button';
+   import 'media-chrome/media-play-button';
+   import 'media-chrome/media-playback-rate-button';
++  import 'media-chrome/media-seek-backward-button';
++  import 'media-chrome/media-seek-forward-button';
+   import 'media-chrome/media-time-display';
+   import 'media-chrome/media-volume-range';
+   import 'media-chrome/menu/media-playback-rate-menu';
+-  import 'media-chrome/menu/media-rendition-menu';
+   import 'media-chrome/menu/media-settings-menu';
+   import 'media-chrome/menu/media-settings-menu-button';
+   import 'media-chrome/menu/media-settings-menu-item';
+@@ -45,7 +57,7 @@
+   import { useSwipe, type SwipeCustomEvent } from 'svelte-gestures';
+   import { t } from 'svelte-i18n';
+   import { fade } from 'svelte/transition';
+-  import './immich-time-range';
++  import './immich-rendition-menu';
+ 
+   const query = createPreloadedQuery(getPublicConfigQuery);
+   const publicConfig = $derived(query.data);
+@@ -79,6 +91,20 @@
+   }: Props = $props();
+ 
+   let videoPlayer: HTMLVideoElement | undefined = $state();
++  const chaptersQuery = createQuery(() => getAssetChaptersQuery(assetId, cacheKey));
++  const chapters = $derived(chaptersQuery.data ?? []);
++  let currentTime = $state(0);
++  let duration = $state(0);
++
++  const onTimeUpdate = () => {
++    currentTime = videoPlayer?.currentTime ?? 0;
++  };
++
++  const onLoadedMetadata = () => {
++    hasLoadedMetadata = true;
++    duration = videoPlayer?.duration ?? 0;
++    onTimeUpdate();
++  };
+   let isLoading = $state(true);
+   let hasLoadedMetadata = $state(false);
+   let assetFileUrl = $derived.by(() => {
+@@ -94,6 +120,7 @@
+   });
+   const aspectRatio = $derived(asset.width && asset.height ? `${asset.width} / ${asset.height}` : undefined);
+   let showVideo = $state(false);
++  let originalRendition = $state<string>();
+   let hasFocused = $state(false);
+   let activeSession: { assetId: string; id: string } | undefined;
+   let rebuildCount = 0;
+@@ -101,6 +128,8 @@
+   const MAX_REBUILDS = 1;
+   const SESSION_ID_REGEX = /\/video\/stream\/([0-9a-f-]{36})\//;
+ 
++  const isOriginalLevel = (level?: Level) => level?.attrs['STABLE-VARIANT-ID'] === 'original';
++
+   // hls.js can abandon fetching an in-flight fragment if it thinks it'll take too long, in which case
+   // it emergency switches to a different variant. This extends the delay even further due to
+   // cold starting another transcode, so let the fragment finish and have steady ABR decide the next level.
+@@ -112,6 +141,21 @@
+   class NoAbandonAbrController extends AbrController {
+     private switchTarget = -1;
+ 
++    private encodedLevel(level: number) {
++      const levels = this.hls.levels;
++      if (!isOriginalLevel(levels[level])) {
++        return level;
++      }
++      const encoded = levels
++        .map((candidate, index) => (isOriginalLevel(candidate) ? -1 : index))
++        .filter((index) => index !== -1);
++      return encoded.findLast((index) => index < level) ?? encoded[0] ?? level;
++    }
++
++    override get firstAutoLevel(): number {
++      return this.encodedLevel(super.firstAutoLevel);
++    }
++
+     protected override onFragLoading(_event: Events.FRAG_LOADING, data: FragLoadingData) {
+       if (data.frag.sn === 'initSegment') {
+         this.switchTarget = data.frag.level;
+@@ -126,10 +170,15 @@
+     }
+ 
+     override get nextAutoLevel(): number {
+-      const level = super.nextAutoLevel;
++      const level = this.encodedLevel(super.nextAutoLevel);
+       const target = this.hls.levels[this.switchTarget];
+-      // Hold the committed level, but only while hls.js still considers it healthy.
+-      if (target && level < this.switchTarget && target.loadError === 0 && target.fragmentError === 0) {
++      if (
++        target &&
++        !isOriginalLevel(target) &&
++        level < this.switchTarget &&
++        target.loadError === 0 &&
++        target.fragmentError === 0
++      ) {
+         return this.switchTarget;
+       }
+       return level;
+@@ -192,7 +241,7 @@
+     // That backward request causes the server to restart transcoding for no reason.
+     Object.defineProperty(api, 'nextLevel', {
+       configurable: true,
+-      get: () => api.currentLevel,
++      get: () => api.manualLevel,
+       set: (level: number) => {
+         api.currentLevel = level;
+       },
+@@ -207,9 +256,12 @@
+         activeSession = { assetId, id };
+       }
+ 
++      const originalLevel = api.levels.findIndex((level) => isOriginalLevel(level));
++      originalRendition = originalLevel === -1 ? undefined : String(originalLevel);
++
+       const keep = await mediaCapabilitiesManager.efficientLevels(api.levels);
+       for (let i = api.levels.length - 1; i >= 0; i--) {
+-        if (!keep.has(i)) {
++        if (!keep.has(i) && !isOriginalLevel(api.levels[i])) {
+           api.removeLevel(i);
+         }
+       }
+@@ -247,6 +299,8 @@
+   $effect(() => {
+     // reactive on `assetFileUrl` changes
+     hasLoadedMetadata = false;
++    currentTime = 0;
++    duration = 0;
+     if (videoPlayer && assetFileUrl) {
+       hasFocused = false;
+       rebuildCount = 0;
+@@ -391,7 +445,9 @@
+             {...useSwipe(onSwipe)}
+             class="h-full object-contain"
+             oncanplay={(e: Event) => handleCanPlay(e.currentTarget as HTMLVideoElement)}
+-            onloadedmetadata={() => (hasLoadedMetadata = true)}
++            onloadedmetadata={onLoadedMetadata}
++            ontimeupdate={onTimeUpdate}
++            ondurationchange={() => (duration = videoPlayer?.duration ?? 0)}
+             onended={onVideoEnded}
+             onseeking={onSeeking}
+             onplaying={(e: Event) => {
+@@ -417,7 +473,9 @@
+             {...useSwipe(onSwipe)}
+             class="h-full object-contain"
+             oncanplay={(e) => handleCanPlay(e.currentTarget)}
+-            onloadedmetadata={() => (hasLoadedMetadata = true)}
++            onloadedmetadata={onLoadedMetadata}
++            ontimeupdate={onTimeUpdate}
++            ondurationchange={() => (duration = videoPlayer?.duration ?? 0)}
+             onended={onVideoEnded}
+             onseeking={onSeeking}
+             onplaying={(e) => {
+@@ -448,26 +506,37 @@
+               <media-settings-menu-item class="mx-1 rounded-lg p-1 ps-2">
+                 {$t('video_quality')}
+                 <Icon slot="suffix" icon={mdiChevronRight} class="m-2" />
+-                <media-rendition-menu slot="submenu" hidden>
++                <immich-rendition-menu
++                  slot="submenu"
++                  hidden
++                  original-rendition={originalRendition}
++                  original-label={$t('video_quality_original')}
++                >
+                   <Icon slot="back-icon" icon={mdiChevronLeft} class="m-2" />
+                   <span slot="title">{$t('video_quality')}</span>
+-                </media-rendition-menu>
++                </immich-rendition-menu>
+               </media-settings-menu-item>
+             {/if}
+           </media-settings-menu>
+         {/if}
+ 
+         <div class="pointer-events-none absolute inset-x-0 bottom-0 h-48 bg-black/80 mask-smoothstep-to-top"></div>
+-        <div class="pointer-events-none relative z-10 flex h-32 w-full flex-col justify-end px-4">
+-          <media-control-bar part="bottom" class="pointer-events-auto flex h-10 w-full gap-2">
++        <div class="pointer-events-none relative z-10 flex h-32 w-full flex-col justify-end px-2 sm:px-4">
++          <media-control-bar part="bottom" class="pointer-events-auto flex h-10 w-full gap-0.5 sm:gap-2">
++            <media-seek-backward-button seekoffset="10" class="shrink-0 rounded-full p-1.5 outline-none sm:p-2"
++            ></media-seek-backward-button>
+             <media-play-button class="shrink-0 rounded-full p-2 outline-none">
+               <Icon slot="play" icon={mdiPlay} />
+               <Icon slot="pause" icon={mdiPause} />
+             </media-play-button>
++            <media-seek-forward-button seekoffset="10" class="shrink-0 rounded-full p-1.5 outline-none sm:p-2"
++            ></media-seek-forward-button>
+             <media-time-display showduration class="rounded-lg p-2 outline-none"></media-time-display>
+ 
+             <span class="grow"></span>
+ 
++            <VideoChapterMenu {chapters} player={videoPlayer} ready={hasLoadedMetadata} {currentTime} />
++
+             <div
+               class="volume-wrapper shrink-0 rounded-full bg-light-100/0 transition-colors duration-400 hover:bg-light-100"
+             >
+@@ -488,8 +557,7 @@
+               <media-settings-menu-button class="shrink-0 rounded-full p-2 outline-none"></media-settings-menu-button>
+             {/if}
+           </media-control-bar>
+-          <immich-time-range class="pointer-events-auto h-8 w-full rounded-lg px-2 pb-3 outline-none"
+-          ></immich-time-range>
++          <div class="pointer-events-auto"><VideoTimeline {assetId} {chapters} {duration} /></div>
+         </div>
+       </media-controller>
+ 
+@@ -547,12 +615,12 @@
+     font-variant-numeric: tabular-nums;
+   }
+ 
+-  immich-time-range,
++  :global(immich-time-range),
+   media-volume-range {
+     --media-control-hover-background: none;
+   }
+ 
+-  immich-time-range:hover,
++  :global(immich-time-range:hover),
+   media-volume-range:hover {
+     --media-range-thumb-opacity: 1;
+   }
+diff --git a/web/src/lib/components/asset-viewer/VideoTimeline.spec.ts b/web/src/lib/components/asset-viewer/VideoTimeline.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2818dd39f8f5e18f059af755c888b11fddf8f02d
+--- /dev/null
++++ b/web/src/lib/components/asset-viewer/VideoTimeline.spec.ts
+@@ -0,0 +1,46 @@
++import VideoTimeline from '#lib/components/asset-viewer/VideoTimeline.svelte';
++import { MediaUIEvents } from 'media-chrome/constants';
++import { render } from 'vitest-browser-svelte';
++
++describe('VideoTimeline', () => {
++  const assetId = 'asset-id';
++  const chapters = [
++    { startTime: 0, endTime: 5, title: 'Intro' },
++    { startTime: 5, endTime: 10, title: 'End' },
++  ];
++
++  it('places chapter markers on the playback timeline', async () => {
++    const { baseElement } = await render(VideoTimeline, { assetId, chapters, duration: 10 });
++    const markers = baseElement.querySelectorAll(':scope [aria-hidden] span');
++    expect(markers).toHaveLength(1);
++    expect((markers[0] as HTMLElement).style.left).toBe('50%');
++    expect(baseElement.querySelector('immich-time-range')).not.toBeNull();
++  });
++
++  it.each([0, NaN, Infinity])('omits markers when duration is unavailable: %s', async (duration) => {
++    const { baseElement } = await render(VideoTimeline, { assetId, chapters, duration });
++    expect(baseElement.querySelector('[aria-hidden]')).toBeNull();
++  });
++
++  it('shows the normal seek bar for videos without chapters', async () => {
++    const { baseElement } = await render(VideoTimeline, { assetId, chapters: [], duration: 10 });
++    expect(baseElement.querySelectorAll(':scope [aria-hidden] span')).toHaveLength(0);
++    expect(baseElement.querySelector('immich-time-range')).not.toBeNull();
++  });
++
++  it('debounces preview requests, clamps the last frame and clears the preview on pointer exit', async () => {
++    const { baseElement } = await render(VideoTimeline, { assetId, chapters, duration: 10 });
++    const range = baseElement.querySelector('immich-time-range')!;
++    const preview = (detail: number | null) =>
++      range.dispatchEvent(new CustomEvent(MediaUIEvents.MEDIA_PREVIEW_REQUEST, { detail }));
++
++    preview(2);
++    preview(10);
++    expect(range.querySelector('img')).toBeNull();
++    await expect
++      .poll(() => range.querySelector('img')?.getAttribute('src'))
++      .toContain('/assets/asset-id/video/preview?time=9');
++    preview(null);
++    await expect.poll(() => range.querySelector('img')).toBeNull();
++  });
++});
+diff --git a/web/src/lib/components/asset-viewer/VideoTimeline.svelte b/web/src/lib/components/asset-viewer/VideoTimeline.svelte
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe4b599ec360aef3f3beb493a434bcbafdbd5b1f
+--- /dev/null
++++ b/web/src/lib/components/asset-viewer/VideoTimeline.svelte
+@@ -0,0 +1,151 @@
++<script lang="ts">
++  import { getAssetVideoPreviewSheetUrl, getAssetVideoPreviewUrl } from '#lib/utils.ts';
++  import type { AssetChapterResponseDto } from '@immich/sdk';
++  import { MediaUIEvents } from 'media-chrome/constants';
++  import './immich-time-range.ts';
++
++  let { assetId, chapters, duration }: { assetId: string; chapters: AssetChapterResponseDto[]; duration: number } =
++    $props();
++
++  let range: HTMLElement | undefined = $state();
++  let pointerTime: number | null = $state(null);
++  let requestedUrl: string | undefined = $state();
++  let imageReady = $state(false);
++  let sheet = $state<{
++    url: string;
++    width: number;
++    height: number;
++    columns: number;
++    interval: number;
++    count: number;
++  }>();
++  const seekTime = $derived.by(() => {
++    if (pointerTime === null || !Number.isFinite(pointerTime) || !Number.isFinite(duration) || duration <= 0) {
++      return;
++    }
++    return Math.max(0, Math.min(pointerTime, duration - 0.001));
++  });
++  const previewUrl = $derived.by(() => {
++    if (seekTime === undefined || sheet) {
++      return;
++    }
++    const interval = Math.max(1, Math.ceil(duration / 120));
++    return getAssetVideoPreviewUrl(assetId, Math.floor(seekTime / interval) * interval);
++  });
++  const cell = $derived(
++    sheet && seekTime !== undefined ? Math.min(sheet.count - 1, Math.floor(seekTime / sheet.interval)) : undefined,
++  );
++
++  $effect(() => {
++    const url = getAssetVideoPreviewSheetUrl(assetId);
++    const request = new AbortController();
++    let objectUrl: string | undefined;
++    let retry: ReturnType<typeof setTimeout> | undefined;
++    sheet = undefined;
++
++    const preload = async (remaining: number) => {
++      const response = await fetch(url, { signal: request.signal });
++      if (response.status === 204 && remaining > 0) {
++        retry = setTimeout(() => void preload(remaining - 1).catch(() => {}), 5000);
++        return;
++      }
++      const layout = response.headers.get('X-Immich-Preview-Layout')?.split(',').map(Number);
++      if (!response.ok || layout?.length !== 5 || layout.some((value) => !Number.isSafeInteger(value) || value <= 0)) {
++        return;
++      }
++      const [width, height, columns, interval, count] = layout;
++      const blob = await response.blob();
++      if (request.signal.aborted) {
++        return;
++      }
++      objectUrl = URL.createObjectURL(blob);
++      const image = new Image();
++      image.src = objectUrl;
++      await image.decode();
++      if (
++        !request.signal.aborted &&
++        image.naturalWidth === width * columns &&
++        image.naturalHeight === height * Math.ceil(count / columns)
++      ) {
++        sheet = { url: objectUrl, width, height, columns, interval, count };
++      }
++    };
++
++    void preload(12).catch(() => {});
++    return () => {
++      request.abort();
++      clearTimeout(retry);
++      if (objectUrl) {
++        URL.revokeObjectURL(objectUrl);
++      }
++    };
++  });
++
++  $effect(() => {
++    const element = range;
++    if (!element) {
++      return;
++    }
++    const onPreview = (event: Event) => (pointerTime = (event as CustomEvent<number | null>).detail);
++    element.addEventListener(MediaUIEvents.MEDIA_PREVIEW_REQUEST, onPreview);
++    return () => element.removeEventListener(MediaUIEvents.MEDIA_PREVIEW_REQUEST, onPreview);
++  });
++
++  $effect(() => {
++    const url = previewUrl;
++    if (!url) {
++      requestedUrl = undefined;
++      return;
++    }
++    const timer = setTimeout(() => {
++      requestedUrl = url;
++      imageReady = false;
++    }, 120);
++    return () => clearTimeout(timer);
++  });
++</script>
++
++<div class="relative h-8 w-full px-2 pb-3">
++  <immich-time-range
++    bind:this={range}
++    class="size-full rounded-lg outline-none"
++    style:--media-preview-transition-delay-in="0s"
++    style:--media-preview-transition-duration-in="0s"
++  >
++    <div slot="preview" class="flex flex-col items-center overflow-hidden rounded-lg bg-black/85 text-white shadow-md">
++      {#if sheet && cell !== undefined}
++        <div class="relative overflow-hidden" style:width={`${sheet.width}px`} style:height={`${sheet.height}px`}>
++          <img
++            src={sheet.url}
++            alt=""
++            class="absolute max-w-none"
++            style:width={`${sheet.width * sheet.columns}px`}
++            style:left={`${-(cell % sheet.columns) * sheet.width}px`}
++            style:top={`${-Math.floor(cell / sheet.columns) * sheet.height}px`}
++          />
++        </div>
++      {:else if requestedUrl && requestedUrl === previewUrl}
++        {#key requestedUrl}
++          <img
++            src={requestedUrl}
++            alt=""
++            class="max-h-27 max-w-48 object-contain"
++            class:hidden={!imageReady}
++            onload={() => (imageReady = true)}
++          />
++        {/key}
++      {/if}
++      <media-preview-time-display class="px-2 py-1 text-xs"></media-preview-time-display>
++    </div>
++  </immich-time-range>
++  {#if Number.isFinite(duration) && duration > 0}
++    <div aria-hidden="true" class="pointer-events-none absolute inset-x-2 top-0 h-5">
++      {#each chapters as chapter (chapter.startTime)}
++        {#if chapter.startTime > 0 && chapter.startTime < duration}
++          <span class="absolute top-1.5 h-2 w-0.5 bg-dark/80" style:left={`${(chapter.startTime / duration) * 100}%`}
++          ></span>
++        {/if}
++      {/each}
++    </div>
++  {/if}
++</div>
+diff --git a/web/src/lib/components/asset-viewer/immich-rendition-menu.ts b/web/src/lib/components/asset-viewer/immich-rendition-menu.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..15a565ad87afaf0d8dc28b6cf28065675f459796
+--- /dev/null
++++ b/web/src/lib/components/asset-viewer/immich-rendition-menu.ts
+@@ -0,0 +1,32 @@
++import { MediaRenditionMenu } from 'media-chrome/menu/media-rendition-menu';
++
++type Rendition = Parameters<MediaRenditionMenu['formatRendition']>[0];
++type FormatOptions = Parameters<MediaRenditionMenu['formatRendition']>[1];
++
++const LABEL_ATTRIBUTES = new Set(['original-rendition', 'original-label']);
++
++class ImmichRenditionMenu extends MediaRenditionMenu {
++  static override get observedAttributes(): string[] {
++    return [...MediaRenditionMenu.observedAttributes, ...LABEL_ATTRIBUTES];
++  }
++
++  override attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
++    super.attributeChangedCallback(name, oldValue, newValue);
++    if (LABEL_ATTRIBUTES.has(name) && oldValue !== newValue) {
++      const renditions = this.mediaRenditionList;
++      this.mediaRenditionList = [];
++      this.mediaRenditionList = renditions;
++    }
++  }
++
++  override formatRendition(rendition: Rendition, options?: FormatOptions): string {
++    if (rendition.id === this.getAttribute('original-rendition')) {
++      return this.getAttribute('original-label') ?? 'Original';
++    }
++    return super.formatRendition(rendition, options);
++  }
++}
++
++if (!customElements.get('immich-rendition-menu')) {
++  customElements.define('immich-rendition-menu', ImmichRenditionMenu);
++}
+diff --git a/web/src/lib/queries/asset.query.spec.ts b/web/src/lib/queries/asset.query.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd421ffe802aeb03c23b2860ff68a0e9c982ce45
+--- /dev/null
++++ b/web/src/lib/queries/asset.query.spec.ts
+@@ -0,0 +1,25 @@
++import { getAssetChaptersQuery } from '#lib/queries/asset.query.ts';
++import { queryClient } from '#lib/queries/client.ts';
++import { test } from '#test/unit/fixtures.ts';
++import { setPage } from '#test/unit/mocks/app-state.svelte.ts';
++
++test('loads chapters for an authenticated asset', async ({ api }) => {
++  const chapters = [{ startTime: 0, endTime: 5, title: 'Intro' }];
++  api.on({ getAssetChapters: () => ({ json: chapters }) });
++  await expect(queryClient.query(getAssetChaptersQuery('asset-1', null))).resolves.toEqual(chapters);
++  expect(api.getAssetChapters).toHaveBeenCalledWith({ params: { id: 'asset-1' } });
++});
++
++test('includes the shared-link key in chapter requests and cache keys', async ({ api }) => {
++  setPage({ route: { id: '/(user)/share/[key]/[[photos=photos]]/[[assetId=id]]' }, params: { key: 'share-key' } });
++  const options = getAssetChaptersQuery('asset-1', 'version-1');
++  await expect(queryClient.query(options)).resolves.toEqual([]);
++  expect(api.getAssetChapters).toHaveBeenCalledWith({ params: { id: 'asset-1', key: 'share-key' } });
++  expect(options.queryKey).toContainEqual({ key: 'share-key', slug: undefined });
++});
++
++test('refetches chapter metadata after the asset cache key changes', async ({ api }) => {
++  await queryClient.query(getAssetChaptersQuery('asset-1', 'version-1'));
++  await queryClient.query(getAssetChaptersQuery('asset-1', 'version-2'));
++  expect(api.getAssetChapters.calls).toHaveLength(2);
++});
+diff --git a/web/src/lib/queries/asset.query.ts b/web/src/lib/queries/asset.query.ts
+index 6ad1cbd4a67c2e80eabcf5ace69954bd1cc1a500..13128783639d7efcccba69df08a6ff6b7587fb6a 100644
+--- a/web/src/lib/queries/asset.query.ts
++++ b/web/src/lib/queries/asset.query.ts
+@@ -1,3 +1,4 @@
++import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+ import { eventManager } from '#lib/managers/event-manager.svelte.ts';
+ import { asMutation } from '#lib/queries/client.ts';
+ import { QueryKeys } from '#lib/queries/query-keys.ts';
+@@ -5,6 +6,7 @@ import {
+   checkBulkUpload,
+   deleteAssets,
+   editAsset,
++  getAssetChapters,
+   getAssetEdits,
+   getAssetInfo,
+   getAssetOcr,
+@@ -71,3 +73,11 @@ export const deleteAssetsMutation = (meta?: MutationMeta) =>
+ export const editAssetMutation = () => asMutation(editAsset, { meta: { error: { toast: false } } });
+ 
+ export const removeAssetEditsMutation = () => asMutation(removeAssetEdits, { meta: { error: { toast: false } } });
++
++export const getAssetChaptersQuery = (id: string, cacheKey: string | null) => {
++  const share = authManager.params;
++  return queryOptions({
++    queryKey: QueryKeys.assetChapters({ id, cacheKey, ...share }),
++    queryFn: ({ signal }) => getAssetChapters({ id, ...share }, { signal }),
++  });
++};
+diff --git a/web/src/lib/queries/query-keys.spec.ts b/web/src/lib/queries/query-keys.spec.ts
+index a947b4038d40e6c100b1ae761a4a329416768819..489e86f980bd51fc2774a751e78daaf8ed461ccf 100644
+--- a/web/src/lib/queries/query-keys.spec.ts
++++ b/web/src/lib/queries/query-keys.spec.ts
+@@ -10,6 +10,7 @@ import {
+ } from '#lib/queries/album.query.ts';
+ import { getApiKeysQuery } from '#lib/queries/api-key.query.ts';
+ import {
++  getAssetChaptersQuery,
+   getAssetEditsQuery,
+   getAssetInfoQuery,
+   getAssetOcrQuery,
+@@ -140,6 +141,7 @@ const queries: Record<string, QueryFactory> = {
+   memoriesStatisticsQuery: () => memoriesStatisticsQuery({ isSaved: true }),
+   getAssetStatisticsQuery: () => getAssetStatisticsQuery({ isFavorite: true }),
+   getAssetInfoQuery: () => getAssetInfoQuery({ id }),
++  getAssetChaptersQuery: () => getAssetChaptersQuery(id, null),
+   getAssetOcrQuery: () => getAssetOcrQuery(id),
+   getAssetEditsQuery: () => getAssetEditsQuery(id),
+   getAuthStatusQuery: () => getAuthStatusQuery(),
+diff --git a/web/src/lib/queries/query-keys.ts b/web/src/lib/queries/query-keys.ts
+index eabfa4f95ebb0c849d24cd43bdf6f2d1a3aab43a..ab99759885562f5ad86a1bc800050822e722abc9 100644
+--- a/web/src/lib/queries/query-keys.ts
++++ b/web/src/lib/queries/query-keys.ts
+@@ -72,6 +72,10 @@ export const QueryKeys = {
+   // assets
+   assetStatistics: (params: Parameters<typeof getAssetStatistics>[0]) => ['assets', 'statistics', params],
+   asset: ({ id, ...params }: IdParams & { key?: string; slug?: string }) => ['assets', id, params],
++  assetChapters: ({ id, ...params }: IdParams & { cacheKey: string | null; key?: string; slug?: string }) => {
++    const { cacheKey, ...share } = params;
++    return ['assets', id, 'chapters', share, cacheKey];
++  },
+   assetOcr: ({ id }: IdParams) => ['assets', id, 'ocr'],
+   assetEdits: ({ id }: IdParams) => ['assets', id, 'edits'],
+ 
+diff --git a/web/src/lib/utils.ts b/web/src/lib/utils.ts
+index 0c8cc40aa7325c4202d9826f9c2312de4cd45222..4775db0afc976cf1f6512eb01415b2a646491711 100644
+--- a/web/src/lib/utils.ts
++++ b/web/src/lib/utils.ts
+@@ -13,6 +13,8 @@ import {
+   getAssetOriginalPath,
+   getAssetPlaybackPath,
+   getAssetThumbnailPath,
++  getAssetVideoPreviewPath,
++  getAssetVideoPreviewSheetPath,
+   getBaseUrl,
+   getPeopleThumbnailPath,
+   getUserProfileImagePath,
+@@ -183,6 +185,12 @@ export const getAssetPlaybackUrl = (options: AssetUrlOptions) => {
+   return createUrl(getAssetPlaybackPath(id), { ...authManager.params, c });
+ };
+ 
++export const getAssetVideoPreviewUrl = (id: string, time: number) =>
++  createUrl(getAssetVideoPreviewPath(id), { ...authManager.params, time });
++
++export const getAssetVideoPreviewSheetUrl = (id: string) =>
++  createUrl(getAssetVideoPreviewSheetPath(id), authManager.params);
++
+ export const getAssetHlsUrl = (id: string) => {
+   return createUrl(`/assets/${id}/video/stream/main.m3u8`, authManager.params);
+ };
+diff --git a/web/test/common/handlers.ts b/web/test/common/handlers.ts
+index e59d854ba6ac3e30e32d5d3c5a9f31650156b3a0..3844e15353a815f790342da58f4c73203cb5cf0a 100644
+--- a/web/test/common/handlers.ts
++++ b/web/test/common/handlers.ts
+@@ -230,6 +230,7 @@ export const createHandlers = (data: MockData): Handlers => {
+     emptyTrash: () => ({ json: { count: data.emptyTrash() } }),
+     restoreTrash: () => ({ json: { count: data.restoreTrash() } }),
+     getAssetOcr: ({ params }) => ({ json: data.getOcr(params.id) }),
++    getAssetChapters: () => ({ json: [] }),
+     runAssetJobs: () => ({ status: 204 }),
+     getAssetEdits: ({ params }) => (data.getAsset(params.id) ? { json: data.getAssetEdits(params.id) } : notFound),
+     editAsset: ({ params, body }) => {
+@@ -459,6 +460,8 @@ export const createHandlers = (data: MockData): Handlers => {
+     searchPluginTemplates: () => ({ json: [] }),
+ 
+     playAssetVideo: () => ({ body: minimalMp4, contentType: 'video/mp4' }),
++    getAssetVideoPreview: ({ params }) => media(params.id),
++    getAssetVideoPreviewSheet: () => ({ status: 204 }),
+     viewAsset: ({ params }) => media(params.id),
+     downloadAsset: ({ params }) => media(params.id),
+   };
+diff --git a/web/test/medium/specs/asset-viewer/chapters.spec.ts b/web/test/medium/specs/asset-viewer/chapters.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7afa11611d39bb1a282523c278060fbcaec7916d
+--- /dev/null
++++ b/web/test/medium/specs/asset-viewer/chapters.spec.ts
+@@ -0,0 +1,209 @@
++import { Route } from '#lib/route.ts';
++import { factory } from '#test/common/factories.ts';
++import { expect, test } from '#test/medium/fixtures.ts';
++import { AssetTypeEnum, SharedLinkType } from '@immich/sdk';
++import type HlsVideoElement from 'hls-video-element';
++import { readFileSync } from 'node:fs';
++
++const videoData = new Uint8Array(
++  readFileSync(new URL('../../../../../server/test/fixtures/chapters/no-chapters.mp4', import.meta.url)),
++);
++const videoResponse = {
++  status: 206,
++  body: videoData,
++  contentType: 'video/mp4',
++  headers: {
++    'Accept-Ranges': 'bytes',
++    'Content-Range': `bytes 0-${videoData.length - 1}/${videoData.length}`,
++  },
++};
++const chapters = [
++  { startTime: 0, endTime: 1, title: 'Intro' },
++  { startTime: 1, endTime: 2, title: 'Snow = 雪' },
++  { startTime: 2, endTime: 3, title: null },
++];
++const previewSheetResponse = {
++  body: '<svg xmlns="http://www.w3.org/2000/svg" width="72" height="12"><path fill="red" d="M0 0h24v12H0z"/><path fill="green" d="M24 0h24v12H24z"/><path fill="blue" d="M48 0h24v12H48z"/></svg>',
++  contentType: 'image/svg+xml',
++  headers: { 'X-Immich-Preview-Layout': '24,12,3,1,3' },
++};
++
++test.afterEach(async ({ page }) => {
++  await page.evaluate(() => {
++    localStorage.removeItem('always-load-original-video');
++    localStorage.removeItem('auto-play-video');
++  });
++});
++
++for (const playback of ['original', 'transcoded', 'shared-link']) {
++  test(`seeks embedded chapters during ${playback} playback`, async ({ page, context, data, api }) => {
++    data.publicConfig.ffmpeg.realtime.enabled = false;
++    const asset = factory.asset({
++      type: AssetTypeEnum.Video,
++      originalFileName: 'chapters.mp4',
++      originalMimeType: 'video/mp4',
++      duration: 3000,
++      width: 32,
++      height: 32,
++    });
++    data.addAssets(asset);
++    api.on({
++      getAssetChapters: () => ({ json: chapters }),
++      getAssetVideoPreviewSheet: () => previewSheetResponse,
++      playAssetVideo: () => videoResponse,
++      downloadAsset: () => videoResponse,
++    });
++
++    await page.goto(Route.photos());
++    await page.evaluate((original) => {
++      localStorage.setItem('always-load-original-video', JSON.stringify(original));
++      localStorage.setItem('auto-play-video', 'false');
++    }, playback === 'original');
++
++    let sharedKey: string | undefined;
++    if (playback === 'shared-link') {
++      const link = factory.sharedLink({
++        type: SharedLinkType.Individual,
++        assets: [asset],
++        showExif: false,
++        allowDownload: false,
++      });
++      data.addSharedLinks(link);
++      sharedKey = link.key;
++      await context.clearCookies();
++      await page.goto(Route.viewSharedLink(link));
++    } else {
++      await page.goto(Route.viewAsset(asset));
++    }
++
++    const video = page.locator('media-controller video[slot="media"]');
++    await expect
++      .poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState))
++      .toBeGreaterThanOrEqual(1);
++    const source = await video.getAttribute('src');
++    expect(source).toContain(playback === 'original' ? '/original' : '/video/playback');
++    await page.getByTitle('video_chapters', { exact: true }).click();
++    const chapter = page.getByRole('button', { name: '0:01 Snow = 雪' });
++    await expect(chapter).toBeEnabled();
++    expect((await chapter.boundingBox())!.height).toBeGreaterThanOrEqual(40);
++    await chapter.click();
++    await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(1, 2);
++    await expect(video).toHaveAttribute('src', source!);
++    const timeline = page.locator('immich-time-range');
++    await expect(timeline.locator('..').locator('[aria-hidden] > span')).toHaveCount(2);
++    const bounds = (await timeline.boundingBox())!;
++    await timeline.hover({ position: { x: Math.round(bounds.width * 0.47), y: Math.round(bounds.height / 2) } });
++    const preview = timeline.locator('[slot="preview"]');
++    await expect(preview.locator('img')).toBeVisible();
++    const image = preview.locator('img');
++    await expect(image).toHaveAttribute('src', /^blob:/);
++    await expect(image).toHaveCSS('left', '-24px');
++    await expect(preview.locator('media-preview-time-display')).toContainText('0:01');
++    const imageUrl = await image.getAttribute('src');
++    await page.mouse.down();
++    await page.mouse.move(bounds.x + bounds.width * 0.85, bounds.y + bounds.height / 2);
++    await expect(image).toHaveCSS('left', '-48px');
++    await expect(image).toHaveAttribute('src', imageUrl!);
++    await page.mouse.up();
++    expect(api.getAssetVideoPreview).not.toHaveBeenCalled();
++    expect(api.getAssetVideoPreviewSheet).toHaveBeenCalledWith({
++      params: expect.objectContaining({ id: asset.id, ...(sharedKey && { key: sharedKey }) }),
++    });
++    if (playback === 'transcoded') {
++      const forward = page.locator('media-seek-forward-button');
++      const backward = page.locator('media-seek-backward-button');
++      await expect(forward).toHaveAttribute('seekoffset', '10');
++      await expect(backward).toHaveAttribute('seekoffset', '10');
++      await forward.click();
++      await expect
++        .poll(() => video.evaluate((element: HTMLVideoElement) => element.duration - element.currentTime))
++        .toBeCloseTo(0, 2);
++      await backward.click();
++      await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBe(0);
++      await page.getByTitle('video_chapters', { exact: true }).focus();
++      await page.keyboard.press('Enter');
++      await page.keyboard.press('Tab');
++      await page.keyboard.press('Enter');
++      await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBe(0);
++      await expect(video).toHaveJSProperty('paused', true);
++    }
++    expect(api.getAssetChapters).toHaveBeenCalledWith({
++      params: expect.objectContaining({ id: asset.id, ...(sharedKey && { key: sharedKey }) }),
++    });
++  });
++}
++
++test('switches between Original and Auto without losing chapter navigation', async ({ page, data, api }) => {
++  data.publicConfig.ffmpeg.realtime.enabled = true;
++  const asset = factory.asset({ type: AssetTypeEnum.Video, duration: 3000, width: 32, height: 32 });
++  const session = '08351af7-bf08-4914-bb52-fa4d56ade949';
++  const video = readFileSync(new URL('fixtures/chapter-quality.mp4', import.meta.url));
++  const mediaOffset = video.indexOf('moof') - 4;
++  data.addAssets(asset);
++  api.on({
++    getAssetChapters: () => ({ json: chapters }),
++    getMainPlaylist: () => ({
++      body: [
++        '#EXTM3U',
++        '#EXT-X-VERSION:7',
++        '#EXT-X-STREAM-INF:BANDWIDTH=10000,RESOLUTION=32x32,CODECS="avc1.64000a"',
++        `${session}/0/playlist.m3u8`,
++        '#EXT-X-STREAM-INF:BANDWIDTH=20000,RESOLUTION=32x32,CODECS="avc1.64000a",STABLE-VARIANT-ID="original"',
++        `${session}/15/playlist.m3u8`,
++        '',
++      ].join('\n'),
++      contentType: 'application/vnd.apple.mpegurl',
++    }),
++    getMediaPlaylist: () => ({
++      body: [
++        '#EXTM3U',
++        '#EXT-X-VERSION:7',
++        '#EXT-X-TARGETDURATION:3',
++        '#EXT-X-MEDIA-SEQUENCE:0',
++        '#EXT-X-MAP:URI="init.mp4"',
++        '#EXTINF:3.0,',
++        'seg_0.m4s',
++        '#EXT-X-ENDLIST',
++        '',
++      ].join('\n'),
++      contentType: 'application/vnd.apple.mpegurl',
++    }),
++    getSegment: ({ params }) => ({
++      body: new Uint8Array(
++        params.filename === 'init.mp4' ? video.subarray(0, mediaOffset) : video.subarray(mediaOffset),
++      ),
++      contentType: 'video/mp4',
++    }),
++    endSession: () => ({ status: 204 }),
++  });
++
++  await page.goto(Route.photos());
++  await page.evaluate(() => localStorage.setItem('auto-play-video', 'false'));
++  await page.goto(Route.viewAsset(asset));
++
++  const player = page.locator('hls-video');
++  await expect.poll(() => player.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThanOrEqual(1);
++  const openQualityMenu = async () => {
++    await page.locator('media-settings-menu-button').click();
++    await page
++      .locator('media-settings-menu > media-settings-menu-item')
++      .filter({ has: page.locator('immich-rendition-menu') })
++      .click();
++  };
++
++  await openQualityMenu();
++  const originalPlaylist = page.waitForResponse((response) => response.url().includes(`${session}/15/playlist.m3u8`));
++  await page.getByRole('menuitemradio', { name: 'video_quality_original' }).click();
++  await expect.poll(() => player.evaluate((element: HlsVideoElement) => element.api?.manualLevel)).toBe(1);
++  const response = await originalPlaylist;
++  expect(response.ok()).toBe(true);
++
++  await page.getByTitle('video_chapters', { exact: true }).click();
++  await page.getByRole('button', { name: '0:01 Snow = 雪' }).click();
++  await expect.poll(() => player.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(1, 2);
++
++  await openQualityMenu();
++  await page.locator('immich-rendition-menu [role="menuitemradio"][value="auto"]').click();
++  await expect.poll(() => player.evaluate((element: HlsVideoElement) => element.api?.manualLevel)).toBe(-1);
++  await page.goto(Route.photos());
++});
+diff --git a/web/test/medium/specs/asset-viewer/fixtures/chapter-quality.mp4 b/web/test/medium/specs/asset-viewer/fixtures/chapter-quality.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1098aba152fa0877b0bfca671209a3c05d22565
+GIT binary patch
+literal 1792
+zcmaJ>&ub(_6s}HoLtIx3n7|$)lp0~dWYRs8j4{xVF)U_rMK3N0LR;Nkoo=UprK)B!
+zv!@^)^dAsiA-gA05IikjR(6HGh<7n4;v$H$;2vEMX8c}HCOZc4F;(w--+T3{>b>e=
+zjLk=;UnaU(Wo&|x#%N~cio@8Xl@&#oF_vcCID{UP$=@o&Vhq2B@-GAQ347yV<bR<F
+zoZ*yFq7CPprd{nhITm;#+y8h@L~c+hKN`%so`s1ZD+^EFYXdZ6uivTEQXHnLLYTTq
+zC`Xv|W!S}*$iq}pjP-Js<PpGZH>;A4A7LRJ`sPC=DTajnXFDq8Lu@^&jh_PF(ngPp
+zO)+1HZh&S~GM;nDaK_mdAPo|0?h@jg^_t_<9NXq;;`i#!m7%km&kY99tBBgPLUv|w
+zmz~>&{`}x#dTIkrXEa%pcixwK7MqIi{qpV8xBq_dfY#2GLYL5V3>ve(Q3e_^eKgpN
+zHbz&}aDuIaF?$yFl`)$jVuE6fJD+uB4>mWd(&QTLITpr5Co}@Y8=0&$`JNi@8Tzb5
+zSyEY#Wid%L9eUw2Q_!aKp{N$q1`NfEP`n1!4(5mW0H|LxS#<nRC~gmrl=yi=`~+JA
+z2G5};Zdz3)Hfy5L3?b;DY#G(b89Q?t<`l+tym-jOO-5B`>@iTJ&mP&(l|XX>PYn6V
+z=?sU)x@%LX2ZN7)yzu*1zaDIT`N87%{NR~C?o-405)TR`xzk()+^T_Ee&w|bFD<R`
+z*5yt3LK(oZS(N=$MuyjIyRlTa>l7UuQ?4&B@9yr_=+PIc$ZLh#UZ%XY*kmbUiqa%S
+zuGe`Wd=a<~$HR6TJd}P~1Z~$@x7Teha*_76bnRYa-R?O~gJ;r>WsmEQ5A-}QbstMH
+zdn$CDnvF%6c$V~J=ut)oD?BCgZRt8q9>l81gomXLJ&iO?G|*aaEes4mu#>qqjv&G-
+zMK0aCv*<WH654pBZYL#03=`~>UJ*rF8h5GAO{}nj5~W4a7BLL(A*a(Mz*$Cw&2v@l
+z5hR%~bdDr9Ql$bx;Qh3tMBfXFtP}=zfD+-UBso$bPzj2Ol*pt;v3#%W11F(d2Nt0y
+z=@!1{CqmOEiIUa5c4e|18y~)+l)1NEl<*G85=+~%kKAs3)jonA{)xcrK;|;&7<a{{
+zQz}6fRZ_=Ttpe}(w&YiV8>on9_@E`-3Wi&6)NH;(cX91n6R@Pbl@>j>`2q-SWa+N(
+zq(qPK9?(MM5<6%=HIwb($<E35-eq%x!#}^dfBTbrKm2s#)>{_)3yw!xR~OROtB2qH
+z3}d>r|6=c*YYTS?Tl>Pamd{tbwI93<O#I`mtMcNft@xu$)6WhLZ+s1EGea?<pEJ-F
+Z0OUxG^hQPEFYQUI`Y`b+tI>bW=0E8mhQj~=
+
+literal 0
+HcmV?d00001
+

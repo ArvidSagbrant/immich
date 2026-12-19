@@ -12,9 +12,10 @@ class ChapterPipelineTests(unittest.TestCase):
     def test_profiles_match_stable_release_series(self):
         self.assertEqual(ci.profile_for("v3.3.6")["name"], "v3.3")
         self.assertEqual(ci.profile_for("v3.4.0")["name"], "v3.4")
+        self.assertEqual(ci.profile_for("v4.0.0")["name"], "v4.0")
 
     def test_rejects_prereleases_branches_and_shell_input(self):
-        for value in ["main", "v3.4.0-rc.0", "v4.0.0", "v3.3.6\nextra", "v3.3.6; true"]:
+        for value in ["main", "v3.4.0-rc.0", "v4.1.0", "v4.0.0-rc.0", "v3.3.6\nextra", "v3.3.6; true"]:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 ci.profile_for(value)
 
@@ -100,11 +101,18 @@ class ChapterPipelineTests(unittest.TestCase):
             self.assertNotEqual(first["image_ref"], ci.resolve("latest", "ArvidSagbrant/immich")["image_ref"])
 
     def test_verification_is_serial_and_uses_the_correct_web_test_framework(self):
-        for tag in ["v3.3.6", "v3.4.0"]:
+        for tag in ["v3.3.6", "v3.4.0", "v4.0.0"]:
             commands = ci.verification_commands(ci.profile_for(tag))
             self.assertTrue(all(command[:4] == ["mise", "run", "-j", "1"] for command in commands))
             self.assertEqual(commands[0][-1], "//:open-api")
-            self.assertEqual(any("//web:test-medium" in command for command in commands), tag == "v3.4.0")
+            self.assertEqual(any("//web:test-medium" in command for command in commands), tag != "v3.3.6")
+
+    def test_v4_checks_the_deployed_player_in_the_upstream_native_environment(self):
+        profile = ci.profile_for("v4.0.0")
+        self.assertRegex(profile["verification_image"], r"^ghcr\.io/immich-app/base-server-dev:[^@]+@sha256:[a-f0-9]{64}$")
+        commands = ci.verification_commands(profile)
+        self.assertTrue(any("src/services/transcoding.service.spec.ts" in command for command in commands))
+        self.assertTrue(any("src/lib/queries/query-keys.spec.ts" in command for command in commands))
 
     def test_apply_checks_conflicts_before_writing_any_files(self):
         with tempfile.TemporaryDirectory() as directory:

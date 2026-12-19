@@ -77,6 +77,7 @@ def resolve(requested, repository):
         "upstream": upstream,
         "upstream_sha": commit,
         "profile": profile["name"],
+        "verification_image": profile.get("verification_image", ""),
         "recipe_sha": recipe,
         "patch_sha": hashlib.sha256(patch.read_bytes()).hexdigest(),
         "build_key": build_key,
@@ -110,12 +111,12 @@ def verification_commands(profile):
         ["//:open-api"],
         ["//web:install"],
         ["//server:check"],
-        ["//server:test", "--run", *BACKEND_TESTS, "--maxWorkers=1"],
+        ["//server:test", "--run", *BACKEND_TESTS, *profile.get("extra_server_tests", []), "--maxWorkers=1"],
         ["//server:test-medium", "--run", "test/medium/specs/services/asset.service.spec.ts", "test/medium/specs/services/metadata.service.spec.ts", "--maxWorkers=1"],
         ["//web:check-typescript"],
         ["//web:check-svelte"],
     ]
-    web_tests = list(WEB_TESTS)
+    web_tests = [*WEB_TESTS, *profile.get("extra_web_tests", [])]
     if profile["browser_tests"]:
         commands.append(["//web:playwright-install", "--with-deps"])
         web_tests.append("src/lib/queries/asset.query.spec.ts")

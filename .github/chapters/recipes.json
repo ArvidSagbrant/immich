@@ -16,6 +16,24 @@
       "name": "v3.4",
       "patch": "patches/v3.4.patch",
       "tested_base": "92b529bd88636c2dbc80da7068f124b417a5298c"
+    },
+    {
+      "browser_tests": true,
+      "extra_server_tests": [
+        "src/controllers/asset-media.controller.spec.ts",
+        "src/services/asset-media.service.spec.ts",
+        "src/services/hls.service.spec.ts",
+        "src/services/job.service.spec.ts",
+        "src/services/media.service.spec.ts",
+        "src/services/transcoding.service.spec.ts"
+      ],
+      "extra_web_tests": ["src/lib/queries/query-keys.spec.ts"],
+      "minimum": [4, 0, 0],
+      "maximum": [4, 1, 0],
+      "name": "v4.0",
+      "patch": "patches/v4.0.patch",
+      "tested_base": "5442733f593aea9b5e826e476fc23ec2e21408da",
+      "verification_image": "ghcr.io/immich-app/base-server-dev:202612172100@sha256:b875868fe826e9259ebd17e71865b53e4853a4e956f1fe2c41c67245d23536b0"
     }
   ],
   "upstream": "immich-app/immich"

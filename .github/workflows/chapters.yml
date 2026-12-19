@@ -94,11 +94,12 @@ jobs:
         if: steps.existing.outputs.found != 'true'
         run: python3 automation/.github/chapters/ci.py apply source
 
-      - name: Install the upstream tool versions
+      - name: Set up mise and install tools for pre-v4 verification
         if: steps.existing.outputs.found != 'true'
         uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca
         with:
-          version: 2026.11.3
+          version: ${{ steps.plan.outputs.verification_image != '' && '2026.12.0' || '2026.11.3' }}
+          install: ${{ steps.plan.outputs.verification_image == '' }}
           working_directory: source
           github_token: ${{ secrets.GITHUB_TOKEN }}
           persist_github_token: false
@@ -108,7 +109,7 @@ jobs:
             github:webassembly/binaryen github:extism/js-pdk github:jellyfin/jellyfin-ffmpeg
 
       - name: Use the runner's JDK 21 for OpenAPI generation
-        if: steps.existing.outputs.found != 'true'
+        if: steps.existing.outputs.found != 'true' && steps.plan.outputs.verification_image == ''
         run: |
           test -x "$JAVA_HOME_21_X64/bin/java"
           echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
@@ -119,8 +120,29 @@ jobs:
         run: mise -C automation/.github/chapters run -j 1 test
 
       - name: Regenerate API clients and verify the feature
-        if: steps.existing.outputs.found != 'true'
+        if: steps.existing.outputs.found != 'true' && steps.plan.outputs.verification_image == ''
         run: python3 automation/.github/chapters/ci.py verify source
+
+      - name: Regenerate API clients and verify the feature with upstream native libraries
+        if: steps.existing.outputs.found != 'true' && steps.plan.outputs.verification_image != ''
+        env:
+          VERIFICATION_IMAGE: ${{ steps.plan.outputs.verification_image }}
+        run: |
+          docker run --rm --network host --workdir /workspace --entrypoint bash \
+            --mount "type=bind,src=$PWD,dst=/workspace" \
+            --mount "type=bind,src=$(readlink -f "$(command -v mise)"),dst=/usr/local/bin/mise,readonly" \
+            --mount "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock" \
+            --env CI=true --env NODE_OPTIONS --env MISE_JOBS --env MISE_TASK_RUN_AUTO_INSTALL \
+            --env MISE_DISABLE_TOOLS --env npm_config_verify_deps_before_run \
+            --env MISE_TRUSTED_CONFIG_PATHS=/workspace/source --env CARGO_BUILD_JOBS=2 \
+            "$VERIFICATION_IMAGE" -ec '
+              apt-get -qq update
+              apt-get -qq install -y --no-install-recommends openjdk-21-jre-headless
+              mise -C source install --locked node pnpm rust npm:oazapfts npm:@openapitools/openapi-generator-cli \
+                github:webassembly/binaryen github:extism/js-pdk
+              mise -C source/native install --locked conda:nasm
+              python3 automation/.github/chapters/ci.py verify source
+            '
 
       - name: Set up a builder with limited parallelism and memory
         if: steps.existing.outputs.found != 'true'
